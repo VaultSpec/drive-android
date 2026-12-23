@@ -16,11 +16,14 @@ import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.vaultspec.drive.core.DriveException
 import kotlinx.coroutines.CancellationException
 import me.vaultspec.drive.core.Entry
+import me.vaultspec.drive.core.FileVersion
 import me.vaultspec.drive.core.Link
 import me.vaultspec.drive.core.Storage
 import me.vaultspec.drive.core.Transfer
@@ -184,7 +187,10 @@ class Files(val live: DriveSession, private val context: Context, private val sc
                 }
             }
             if (showing != (place to folder?.id)) return@launch
-            result.onSuccess { items = if (place == Place.Shared && folder == null) it else sorted(it); problem = null }.onFailure { problem = say(it) }
+            result.onSuccess {
+                items = if (place == Place.Shared && folder == null) it else sorted(it); problem = null
+                if (place == Place.Files || (place == Place.Shared && folder != null)) folder?.let { f -> remember(f, it) }
+            }.onFailure { problem = say(it) }
             loading = false
             if (!online) return@launch
             withContext(Dispatchers.IO) {
@@ -318,8 +324,182 @@ class Files(val live: DriveSession, private val context: Context, private val sc
         scope.launch {
             val r = runCatching { withContext(Dispatchers.IO) { block() } }
             note = Note(r.exceptionOrNull()?.let(::say) ?: done, if (r.isSuccess) undo else null)
+            forgetListings()
             refresh()
+            if (search != null) runSearch()
         }
+    }
+
+    // ─── Versions ────────────────────────────────────────────────────────────
+
+    /** Can this account change which version is current, or add one? (Owner, or a share that allows editing.) */
+    fun canEdit(e: Entry) = !e.folder && (place == Place.Files || (place == Place.Shared && role == "edit"))
+    /** Deleting a version frees the owner's storage, so only the owner can. */
+    fun canDeleteVersions(e: Entry) = !e.folder && place == Place.Files
+
+    suspend fun versions(e: Entry): List<FileVersion> = withContext(Dispatchers.IO) { client.versions(e.id) }
+
+    fun restoreVersion(e: Entry, v: FileVersion, onDone: () -> Unit = {}) =
+        act("Restored the version from ${shortWhen(v.committedAt)}") { client.restoreVersion(e.id, v.id); scope.launch { onDone() } }
+
+    fun deleteVersion(e: Entry, v: FileVersion, onDone: () -> Unit = {}) =
+        act("Version deleted") { client.deleteVersion(v.id); scope.launch { onDone() } }
+
+    /** Decrypts one version into the open cache (once), checked like any download. */
+    suspend fun decryptedVersion(e: Entry, v: FileVersion): File {
+        if (v.current) return decrypted(e)
+        val dir = File(openDir(), v.id).apply { mkdirs() }
+        val out = File(dir, e.name.replace('/', '_'))
+        if (out.exists()) return out
+        val t = TransferState(nextTransfer++, "${e.name} (${shortWhen(v.committedAt)})", upload = false, total = 0)
+        transfers.add(t)
+        val part = File(dir, ".part")
+        val r = runCatching {
+            withContext(Dispatchers.IO) {
+                client.downloadVersion(e.id, v.id, part.path, object : Transfer {
+                    override fun progress(done: Long, total: Long): Boolean { t.done = done; return !t.cancel.get() }
+                })
+                part.renameTo(out)
+            }
+        }
+        finish(t, r.exceptionOrNull())
+        r.getOrThrow()
+        return out
+    }
+
+    /** Uploads a picked file as the file's newest version (the name stays). */
+    fun uploadVersion(e: Entry, uri: Uri, onDone: () -> Unit = {}) {
+        val info = describe(uri)
+        val t = TransferState(nextTransfer++, e.name, upload = true, total = info.size)
+        transfers.add(t)
+        scope.launch {
+            val r = runCatching {
+                withContext(Dispatchers.IO) {
+                    val thumb = if (info.type.startsWith("image/")) thumbnailOf(uri) else null
+                    val tmp = File.createTempFile("version", null, context.cacheDir)
+                    try {
+                        resolver.openInputStream(uri)!!.use { i -> tmp.outputStream().use { i.copyTo(it) } }
+                        client.upload(tmp.path, e.name, e.mediaType ?: info.type, info.modified, null, e.id, thumb, progress(t))
+                    } finally { tmp.delete() }
+                }
+            }
+            finish(t, r.exceptionOrNull())
+            note = Note(r.exceptionOrNull()?.let(::say) ?: "New version of ${e.name} saved")
+            if (r.isSuccess) { forgetListings(); refresh(); onDone() }
+        }
+    }
+
+    // ─── Search ──────────────────────────────────────────────────────────────
+
+    /** One match: the item, and the folders above it (from the place's top) to show where it is and to go there. */
+    class Hit(val entry: Entry, val trail: List<Entry>) {
+        val where: String get() = trail.joinToString(" / ") { it.name }
+    }
+
+    /** What's being searched for, or null when search is closed. */
+    var search by mutableStateOf<String?>(null)
+        private set
+    var hits by mutableStateOf<List<Hit>>(emptyList())
+        private set
+    /** Still looking through folders, and how many have been read so far. */
+    var searching by mutableStateOf(false)
+        private set
+    var foldersRead by mutableStateOf(0)
+        private set
+    /** True when the walk stopped at the limit before reading every folder. */
+    var searchCapped by mutableStateOf(false)
+        private set
+
+    /** Folder listings read this session (by folder id), and each folder's entry and where it sits. */
+    private val listings = HashMap<String, List<Entry>>()
+    private val trails = HashMap<String, List<Entry>>()
+    private var searchJob: Job? = null
+
+    private fun remember(f: Entry, children: List<Entry>) = synchronized(listings) {
+        listings[f.id] = children
+        trails.getOrPut(f.id) { if (f.id == live.root?.id) emptyList() else path.toList().dropLast(1) }
+    }
+
+    private fun forgetListings() = synchronized(listings) { listings.clear(); trails.clear() }
+
+    fun openSearch() { search = ""; hits = emptyList() }
+
+    /** What a search covers, for its label: the folder open now, else the place. */
+    val searchScope: String? get() = if (place == Place.Offline) null else path.lastOrNull()?.name
+
+    fun closeSearch() { searchJob?.cancel(); search = null; hits = emptyList(); searching = false }
+
+    fun searchFor(q: String) { search = q; runSearch() }
+
+    /**
+     * Names are only readable here, so the phone walks the place being looked at (or, inside a folder, that folder),
+     * folder by folder, and matches the decrypted names itself; folders already read this session aren't fetched
+     * again. Offline matches what's kept.
+     */
+    private fun runSearch() {
+        searchJob?.cancel()
+        val q = search?.trim().orEmpty()
+        if (q.isEmpty()) { hits = emptyList(); searching = false; return }
+        val needle = fold(q)
+        val within = place
+        searchJob = scope.launch {
+            delay(200) // typing settles
+            hits = emptyList(); foldersRead = 0; searchCapped = false; searching = true
+            if (within == Place.Offline) {
+                val o = live.offline
+                hits = o.files.filter { fold(it.name).contains(needle) }.map { k -> Hit(keptEntry(k), emptyList()) }
+                searching = false
+                return@launch
+            }
+            if (!online) { searching = false; return@launch }
+            val found = mutableListOf<Hit>()
+            val queue = ArrayDeque<Pair<Entry, List<Entry>>>()
+            val from = path.toList()
+            withContext(Dispatchers.IO) {
+                if (from.isNotEmpty()) queue.add(from.last() to from) // inside a folder: it and everything under it
+                else if (within == Place.Shared) {
+                    val tops = runCatching { client.sharedWithMe() }.getOrDefault(emptyList())
+                    shared = tops.associateBy { it.entry.id }
+                    for (s in tops) {
+                        if (fold(s.entry.name).contains(needle)) found.add(Hit(s.entry, emptyList()))
+                        if (s.entry.folder) queue.add(s.entry to listOf(s.entry))
+                    }
+                } else live.root?.let { queue.add(it to emptyList()) }
+            }
+            if (found.isNotEmpty()) hits = found.toList()
+            var read = 0
+            while (queue.isNotEmpty() && isActive) {
+                if (read >= SEARCH_FOLDER_LIMIT) { searchCapped = true; break }
+                val (f, trail) = queue.removeFirst()
+                val kids = synchronized(listings) { listings[f.id] } ?: withContext(Dispatchers.IO) {
+                    runCatching { client.children(f.id) }.getOrNull()
+                }?.also { synchronized(listings) { listings[f.id] = it; trails[f.id] = trail } } ?: continue
+                read++
+                var added = false
+                for (k in sorted(kids)) {
+                    if (fold(k.name).contains(needle)) { found.add(Hit(k, trail)); added = true }
+                    if (k.folder) queue.add(k to trail + k)
+                }
+                foldersRead = read
+                if (added) hits = found.toList()
+            }
+            if (isActive) searching = false
+        }
+    }
+
+    /** Goes to a folder found by search: its trail becomes the path. */
+    fun openHit(h: Hit) {
+        if (!h.entry.folder) return
+        path.clear(); path.addAll(h.trail); path.add(h.entry)
+        closeSearch()
+        refresh()
+    }
+
+    /** Goes to the folder a file found by search is in. */
+    fun showInFolder(h: Hit) {
+        path.clear(); path.addAll(h.trail)
+        closeSearch()
+        refresh()
     }
 
     // ─── Links and sharing ───────────────────────────────────────────────────
@@ -444,6 +624,20 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     }
 
     companion object {
+        /** Folders read in one search, at most; enough for big drives without walking forever on a slow connection. */
+        const val SEARCH_FOLDER_LIMIT = 2000
+
+        /** Case and accents don't matter when matching names. */
+        fun fold(s: String): String = java.text.Normalizer.normalize(s.lowercase(java.util.Locale.ROOT), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+
+        /** "23 Dec, 10:05 PM" for a version's time, in the phone's own clock format. */
+        fun shortWhen(iso: String?): String = runCatching {
+            val i = java.time.Instant.parse(iso)
+            val day = i.atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("d MMM"))
+            "$day, " + java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date.from(i))
+        }.getOrDefault("earlier")
+
         /** What to show for an error from the core or the network. */
         fun say(e: Throwable): String = when (e) {
             is DriveException.Offline -> "Can't reach VaultSpec. Check your connection."

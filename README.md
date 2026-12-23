@@ -10,7 +10,9 @@ What it does so far:
 
 - **Phase A3:** photo backup. Off until turned on; photos and videos from the camera go into Camera uploads, encrypted on the phone, on Wi-Fi (or mobile data if allowed), even while Drive is locked. For that the phone keeps only the Camera uploads folder's key and the signing keys, in a Keystore key; turning backup off deletes them.
 
-Version history and search come next (A4).
+- **Phase A4 (part):** version history and search. A file's menu lists its versions (the newest 25 are kept): open an older one, make it current, delete it (your own files), or upload a new version. Search matches names on the phone after decrypting them, so nothing typed is sent; it walks the place, or the folder open, folder by folder, reusing folders already read. In Offline it matches what's kept.
+
+Tablet and foldable layouts and the Play listing come next (rest of A4).
 
 ## What's here
 

@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -103,7 +104,8 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
     val scope = rememberCoroutineScope()
     val files = remember(live) { Files(live, context.applicationContext, scope) }
     DisposableEffect(files) { onDispose { files.close() } }
-    BackHandler(enabled = files.place == Place.Trash || files.path.isNotEmpty()) { files.up() }
+    BackHandler(enabled = files.search == null && (files.place == Place.Trash || files.path.isNotEmpty())) { files.up() }
+    BackHandler(enabled = files.search != null) { files.closeSearch() }
 
     var grid by rememberSaveable { mutableStateOf(false) }
     var menuFor by remember { mutableStateOf<Entry?>(null) }
@@ -113,6 +115,8 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
     var backupOpen by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Entry?>(null) }
     var saving by remember { mutableStateOf<Entry?>(null) }
+    /** The search match whose menu is open (its menu offers "Show in folder"). */
+    var menuHit by remember { mutableStateOf<Files.Hit?>(null) }
 
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) files.upload(uris) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
@@ -129,7 +133,10 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
                 IncomingBanner(incoming.size, if (target.id == files.live.root?.id) "My files" else target.name,
                     onUpload = { files.upload(incoming); onIncomingHandled() }, onDismiss = onIncomingHandled)
             }
-            PullToRefreshBox(isRefreshing = files.loading && files.items.isNotEmpty(), onRefresh = { files.refresh() }, modifier = Modifier.weight(1f)) {
+            if (files.search != null) Box(Modifier.weight(1f)) {
+                SearchResults(files, onOpen = { h -> if (h.entry.folder) files.openHit(h) else preview = h.entry },
+                              onMenu = { h -> menuHit = h; menuFor = h.entry })
+            } else PullToRefreshBox(isRefreshing = files.loading && files.items.isNotEmpty(), onRefresh = { files.refresh() }, modifier = Modifier.weight(1f)) {
                 when {
                     files.items.isEmpty() && files.loading -> Loading()
                     files.items.isEmpty() && files.problem != null -> Problem(files.problem!!) { files.refresh() }
@@ -143,7 +150,7 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
         }
 
         val bottom = transferInset(files) + if (files.place != Place.Trash) 80.dp else 0.dp
-        if (files.target != null) {
+        if (files.target != null && files.search == null) {
             Box(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = Space.lg, bottom = Space.lg + bottom)) {
                 PrimaryButton("New", Lucide.Plus, { addOpen = true }, tall = true)
             }
@@ -161,10 +168,13 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
     }
 
     menuFor?.let { e ->
-        ItemMenu(files, e, onDismiss = { menuFor = null }, onAction = { action ->
-            menuFor = null
+        val hit = menuHit
+        ItemMenu(files, e, inSearch = hit != null, onDismiss = { menuFor = null; menuHit = null }, onAction = { action ->
+            menuFor = null; menuHit = null
             when (action) {
-                ItemAction.Open -> open(files, e) { preview = it }
+                ItemAction.ShowInFolder -> hit?.let { files.showInFolder(it) }
+                ItemAction.Versions -> dialog = Dialog.Versions(e)
+                ItemAction.Open -> if (hit != null && e.folder) files.openHit(hit) else open(files, e) { preview = it }
                 ItemAction.OpenWith -> scope.launch { openWith(context, files, e) }
                 ItemAction.Save -> { saving = e; save.launch(e.name) }
                 ItemAction.Link -> dialog = Dialog.Link(e)
@@ -186,6 +196,8 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
         is Dialog.Move -> MoveSheet(files, d.entry, onDismiss = { dialog = null }) { files.move(d.entry, it); dialog = null }
         is Dialog.Link -> LinkSheet(files, d.entry, onDismiss = { dialog = null })
         is Dialog.ShareWith -> ShareSheet(files, d.entry, onDismiss = { dialog = null })
+        is Dialog.Versions -> VersionsSheet(files, d.entry, onDismiss = { dialog = null },
+                                            onOpen = { v -> scope.launch { openVersionWith(context, files, d.entry, v) } })
         is Dialog.Leave -> AlertDialog(onDismissRequest = { dialog = null }, containerColor = Palette.raised,
             title = { Text("Leave ${d.entry.name}?") },
             text = { Text("It goes from Shared with me, and its copies on this phone are removed. ${files.sharedBy(d.entry) ?: "The owner"} keeps it, and can share it again.") },
@@ -208,9 +220,10 @@ private sealed interface Dialog {
     class Link(val entry: Entry) : Dialog
     class ShareWith(val entry: Entry) : Dialog
     class Leave(val entry: Entry) : Dialog
+    class Versions(val entry: Entry) : Dialog
 }
 
-private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore, KeepOffline, RemoveOffline, Leave }
+private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore, KeepOffline, RemoveOffline, Leave, Versions, ShowInFolder }
 
 /** Folders open in place; images and text preview here; anything else goes to another app. */
 private fun open(files: Files, e: Entry, preview: (Entry) -> Unit) {
@@ -221,6 +234,16 @@ private fun open(files: Files, e: Entry, preview: (Entry) -> Unit) {
 /** Decrypts into the app's private cache and hands another app a read-only content link to that copy. */
 private suspend fun openWith(context: Context, files: Files, e: Entry) {
     val f = runCatching { files.decrypted(e) }.getOrElse { files.note = Files.Note(Files.say(it)); return }
+    handOver(context, files, e, f)
+}
+
+/** The same for one saved version. */
+private suspend fun openVersionWith(context: Context, files: Files, e: Entry, v: me.vaultspec.drive.core.FileVersion) {
+    val f = runCatching { files.decryptedVersion(e, v) }.getOrElse { files.note = Files.Note(Files.say(it)); return }
+    handOver(context, files, e, f)
+}
+
+private fun handOver(context: Context, files: Files, e: Entry, f: File) {
     val uri = FileProvider.getUriForFile(context, context.packageName + ".files", f)
     val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, e.mediaType ?: "application/octet-stream").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     runCatching { context.startActivity(Intent.createChooser(intent, "Open ${e.name}")) }
@@ -233,6 +256,7 @@ private suspend fun openWith(context: Context, files: Files, e: Entry) {
 private fun TopBar(files: Files, grid: Boolean, onGrid: () -> Unit, onAccount: () -> Unit) {
     val p = Palette
     Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = Space.lg).padding(top = Space.sm)) {
+        if (files.search != null) { SearchBar(files); Spacer(Modifier.height(Space.sm)); return@Column }
         Row(verticalAlignment = Alignment.CenterVertically) {
             val nested = files.place == Place.Trash || files.path.isNotEmpty()
             if (nested) IconAction(Lucide.ArrowLeft, "Back") { files.up() }
@@ -240,6 +264,7 @@ private fun TopBar(files: Files, grid: Boolean, onGrid: () -> Unit, onAccount: (
             Spacer(Modifier.width(Space.sm))
             Text(title(files), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
                  modifier = Modifier.weight(1f).semantics { heading() })
+            if (files.place != Place.Trash) IconAction(Lucide.Search, "Search ${files.searchScope ?: top(files.place)}") { files.openSearch() }
             IconAction(if (grid) Lucide.List else Lucide.Grid2x2, if (grid) "Show as list" else "Show as grid", onGrid)
             Spacer(Modifier.width(Space.xs))
             val name = files.live.account.username ?: files.live.account.active.firstOrNull() ?: ""
@@ -587,9 +612,10 @@ private fun SheetAction(icon: ImageVector, label: String, danger: Boolean = fals
 }
 
 @Composable
-private fun ItemMenu(files: Files, e: Entry, onDismiss: () -> Unit, onAction: (ItemAction) -> Unit) {
+private fun ItemMenu(files: Files, e: Entry, inSearch: Boolean = false, onDismiss: () -> Unit, onAction: (ItemAction) -> Unit) {
     Sheet(onDismiss) {
-        SheetTitle(e.name, rowDetail(files, e))
+        SheetTitle(e.name, if (inSearch) detail(e) else rowDetail(files, e))
+        if (inSearch && files.place != Place.Offline) SheetAction(Lucide.FolderInput, "Show in folder") { onAction(ItemAction.ShowInFolder) }
         if (files.place == Place.Trash) {
             SheetAction(Lucide.RotateCcw, "Restore") { onAction(ItemAction.Restore) }
             return@Sheet
@@ -599,6 +625,7 @@ private fun ItemMenu(files: Files, e: Entry, onDismiss: () -> Unit, onAction: (I
             SheetAction(Lucide.Eye, "Preview") { onAction(ItemAction.Open) }
             SheetAction(Lucide.Share2, "Open in another app") { onAction(ItemAction.OpenWith) }
             SheetAction(Lucide.Download, "Save a copy") { onAction(ItemAction.Save) }
+            if (files.online && (files.place == Place.Files || files.place == Place.Shared)) SheetAction(Lucide.History, "Versions") { onAction(ItemAction.Versions) }
         }
         val insidePin = files.place == Place.Offline && files.path.isNotEmpty()
         when {
@@ -942,4 +969,168 @@ private fun decodeScaled(f: File): Bitmap? {
 
 private fun copy(context: Context, text: String) {
     (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Link", text))
+}
+
+// ─── Search ──────────────────────────────────────────────────────────────────
+
+/** Replaces the top bar while searching: back, the field, and clear. */
+@Composable
+private fun SearchBar(files: Files) {
+    val p = Palette
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val q = files.search.orEmpty()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconAction(Lucide.ArrowLeft, "Close search") { files.closeSearch() }
+        Spacer(Modifier.width(Space.xs))
+        val shape = Pill
+        Row(Modifier.weight(1f).heightIn(min = 44.dp).clip(shape).background(p.surface).border(1.dp, p.outline, shape).padding(start = Space.lg),
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(Lucide.Search, null, Modifier.size(16.dp), tint = p.muted)
+            Spacer(Modifier.width(Space.sm))
+            Box(Modifier.weight(1f).padding(vertical = 10.dp)) {
+                val style = MaterialTheme.typography.bodyLarge.copy(color = p.text)
+                if (q.isEmpty()) Text("Search ${files.searchScope ?: top(files.place)}", style = style.copy(color = p.faint), maxLines = 1)
+                androidx.compose.foundation.text.BasicTextField(q, { files.searchFor(it.take(200)) }, singleLine = true, textStyle = style,
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(p.accentText),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { keyboard?.hide() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDescription = "Search ${files.searchScope ?: top(files.place)}" })
+            }
+            if (q.isNotEmpty()) IconAction(Lucide.X, "Clear search") { files.searchFor("") } else Spacer(Modifier.width(Space.sm))
+        }
+    }
+}
+
+@Composable
+private fun SearchResults(files: Files, onOpen: (Files.Hit) -> Unit, onMenu: (Files.Hit) -> Unit) {
+    val p = Palette
+    val q = files.search.orEmpty().trim()
+    Column(Modifier.fillMaxSize()) {
+        // What the search is doing: names are matched here, after decrypting them, so the phone reads each folder
+        if (q.isNotEmpty() && files.place != Place.Offline) {
+            val status = when {
+                files.searching -> "Looking through folders on this phone… ${files.foldersRead} read"
+                files.searchCapped -> "Stopped after ${files.foldersRead} folders. Open a folder and search from there to go deeper."
+                files.foldersRead == 0 -> null
+                else -> "Searched ${files.foldersRead} ${if (files.foldersRead == 1) "folder" else "folders"}"
+            }
+            if (status != null) Row(Modifier.padding(horizontal = Space.xl, vertical = Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                Text(status, style = MaterialTheme.typography.bodySmall, color = p.muted, modifier = Modifier.weight(1f))
+            }
+            if (files.searching) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = Space.xl).height(2.dp),
+                                                         color = p.accent, trackColor = p.surface)
+        }
+        when {
+            q.isEmpty() -> CenterNote(Lucide.Search, "Search by name",
+                "Names are encrypted, so they're matched on this phone after it decrypts them. Nothing you type is sent to VaultSpec.")
+            files.hits.isEmpty() && !files.searching -> CenterNote(Lucide.Search, "No names match",
+                if (!files.online && files.place != Place.Offline) "You're offline. Search Offline for files kept on this phone." else "Try fewer letters, or another place.")
+            else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = Space.sm, end = Space.sm, bottom = 120.dp)) {
+                items(files.hits, key = { it.entry.id }) { h -> HitRow(files, h, onOpen, onMenu) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HitRow(files: Files, h: Files.Hit, onOpen: (Files.Hit) -> Unit, onMenu: (Files.Hit) -> Unit) {
+    val p = Palette
+    val e = h.entry
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(Radius.small)).clickable { onOpen(h) }.padding(horizontal = Space.sm),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(p.surface), contentAlignment = Alignment.Center) {
+            val bmp = thumbnail(files, e)
+            if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else { val l = look(e); Icon(l.icon, null, Modifier.size(22.dp), tint = l.tint()) }
+        }
+        Spacer(Modifier.width(Space.md))
+        Column(Modifier.weight(1f)) {
+            Text(highlighted(e.name, files.search.orEmpty().trim()), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val where = when {
+                files.place == Place.Offline -> files.live.offline.files.find { it.id == e.id }?.path?.joinToString(" / ")?.takeIf { it.isNotEmpty() }
+                else -> h.where.takeIf { it.isNotEmpty() }
+            } ?: top(files.place)
+            Text("in $where", style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconAction(Lucide.EllipsisVertical, "More for ${e.name}") { onMenu(h) }
+    }
+}
+
+/** The name with the matched part in the accent colour (matching ignores case and accents, like the search). */
+@Composable
+private fun highlighted(name: String, q: String): androidx.compose.ui.text.AnnotatedString {
+    val accent = Palette.accentText
+    return androidx.compose.ui.text.buildAnnotatedString {
+        append(name)
+        if (q.isEmpty()) return@buildAnnotatedString
+        // Fold each character on its own so positions line up with the name as shown
+        val folded = name.map { Files.fold(it.toString()).ifEmpty { it.toString() }.first() }.joinToString("")
+        val at = folded.indexOf(Files.fold(q))
+        if (at >= 0 && at + q.length <= name.length) addStyle(androidx.compose.ui.text.SpanStyle(color = accent, fontWeight = FontWeight.SemiBold), at, at + q.length)
+    }
+}
+
+// ─── Versions ────────────────────────────────────────────────────────────────
+
+/** A file's saved versions: open one, make an older one current, delete one, or upload a new version. */
+@Composable
+private fun VersionsSheet(files: Files, e: Entry, onDismiss: () -> Unit, onOpen: (me.vaultspec.drive.core.FileVersion) -> Unit) {
+    val p = Palette
+    val scope = rememberCoroutineScope()
+    var list by remember { mutableStateOf<List<me.vaultspec.drive.core.FileVersion>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf<me.vaultspec.drive.core.FileVersion?>(null) }
+    val load: () -> Unit = {
+        scope.launch {
+            runCatching { files.versions(e) }.onSuccess { list = it; error = null }.onFailure { error = Files.say(it) }
+        }
+    }
+    LaunchedEffect(e.id) { load() }
+    val pickVersion = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) files.uploadVersion(e, uri) { load() }
+    }
+    val canEdit = files.canEdit(e)
+    Sheet(onDismiss) {
+        SheetTitle("Versions of ${e.name}", "Each upload with the same name, or a new version from here, is kept. The 25 newest stay.")
+        when {
+            error != null -> Text(error!!, style = MaterialTheme.typography.bodyMedium, color = p.danger,
+                                  modifier = Modifier.padding(horizontal = Space.xl, vertical = Space.md))
+            list == null -> Box(Modifier.fillMaxWidth().padding(Space.xl), contentAlignment = Alignment.Center) { Loading() }
+            else -> LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                items(list!!, key = { it.id }) { v ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(role = Role.Button) { onOpen(v) }.padding(start = Space.xl, end = Space.sm),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(if (v.current) Lucide.CircleCheck else Lucide.History, null, Modifier.size(20.dp), tint = if (v.current) p.accentText else p.muted)
+                        Spacer(Modifier.width(Space.lg))
+                        Column(Modifier.weight(1f)) {
+                            Text(Files.shortWhen(v.committedAt) + if (v.current) " · current" else "", style = MaterialTheme.typography.bodyLarge,
+                                 fontWeight = if (v.current) FontWeight.SemiBold else null)
+                            val by = v.author?.let { if (it in files.live.account.active) "you" else it }
+                            Text(listOfNotNull("${bytes(v.size)} encrypted", by?.let { "by $it" }).joinToString(" · "),
+                                 style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        IconAction(Lucide.Eye, "Open the version from ${Files.shortWhen(v.committedAt)}") { onOpen(v) }
+                        if (!v.current && canEdit) IconAction(Lucide.RotateCcw, "Make the version from ${Files.shortWhen(v.committedAt)} current") {
+                            files.restoreVersion(e, v) { load() }
+                        }
+                        if (!v.current && files.canDeleteVersions(e)) IconAction(Lucide.Trash2, "Delete the version from ${Files.shortWhen(v.committedAt)}") { deleting = v }
+                    }
+                }
+            }
+        }
+        if (canEdit) {
+            Spacer(Modifier.height(Space.md))
+            PrimaryButton("Upload a new version", Lucide.Upload, { pickVersion.launch(arrayOf("*/*")) },
+                          Modifier.padding(horizontal = Space.xl).fillMaxWidth())
+        }
+    }
+    deleting?.let { v ->
+        AlertDialog(onDismissRequest = { deleting = null }, containerColor = Palette.raised,
+            title = { Text("Delete this version?") },
+            text = { Text("The version of ${e.name} from ${Files.shortWhen(v.committedAt)} is deleted for good, and its storage is freed. The current version stays.") },
+            confirmButton = { TextButton(onClick = { files.deleteVersion(e, v) { load() }; deleting = null }) { Text("Delete", color = Palette.danger) } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel", color = Palette.muted) } })
+    }
 }
