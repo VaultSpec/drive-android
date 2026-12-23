@@ -1,0 +1,109 @@
+package com.vaultspec.drive.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import me.vaultspec.account.AccountClient
+import me.vaultspec.account.AccountServerException
+import me.vaultspec.account.AccountSession
+import me.vaultspec.account.SignedIn
+import me.vaultspec.account.VaultSpecAccount
+import me.vaultspec.drive.core.DriveClient
+import me.vaultspec.drive.core.DriveException
+import me.vaultspec.drive.core.Entry
+import me.vaultspec.drive.core.Tokens
+import java.security.SecureRandom
+
+/** Where the app's servers are (BuildConfig, so debug builds can point at a local stack). */
+data class Servers(val cloud: String, val drive: String, val mail: String, val web: String)
+
+/**
+ * A signed-in drive on this phone. The account library signs in and opens the account's "drive" and "mail" product
+ * keys; everything after that (keys down the folder tree, names, uploads, downloads, links) happens in the Drive core,
+ * the same Rust code the desktop app uses, checked against the web's format. The server only sees ciphertext.
+ */
+class DriveSession private constructor(
+    session: AccountSession,
+    account: StoredAccount,
+    /** The drive key then the Mail key. In memory while unlocked; on disk only behind biometrics. */
+    internal val keys: ByteArray,
+    private val accounts: AccountClient,
+    private val device: Device,
+    servers: Servers,
+) {
+    @Volatile var session = session
+        private set
+    var account = account
+        private set
+
+
+    val client: DriveClient = DriveClient(
+        servers.drive, servers.mail, servers.web, account.id, account.active,
+        keys.copyOfRange(0, 32), keys.copyOfRange(32, 64), Bridge(),
+    )
+
+    lateinit var root: Entry
+        private set
+
+    /** The core asks for the token on its own threads; renewing goes through the account library once. */
+    private inner class Bridge : Tokens {
+        override fun accessToken(): String = session.accessToken
+        override fun renew(): String = runBlocking {
+            try {
+                accounts.refresh(session).also { session = it; device.saveRefreshToken(it.refreshToken) }.accessToken
+            } catch (e: AccountServerException) {
+                throw DriveException.SignedOut()
+            } catch (e: java.io.IOException) {
+                throw DriveException.Offline(e.message ?: "offline")
+            }
+        }
+    }
+
+    private suspend fun open() = withContext(Dispatchers.IO) {
+        root = client.start()
+        device.saveAccount(account)
+        device.saveRefreshToken(session.refreshToken)
+    }
+
+    /** Signs this phone out: the session ends at Cloud, and the keys and everything stored here are erased. */
+    suspend fun signOut() {
+        runCatching { accounts.signOut(session) }
+        forget()
+        device.eraseAll()
+    }
+
+    /** Locks: the keys leave memory; the session and the biometric copy stay. */
+    fun forget() {
+        keys.fill(0)
+        runCatching { client.destroy() }
+    }
+
+    companion object {
+        private fun stored(a: VaultSpecAccount) = StoredAccount(a.id, a.username,
+            a.addresses.map { StoredAddress(it.id, it.address.lowercase(), it.active, it.main) })
+
+        private fun random32() = ByteArray(32).also { SecureRandom().nextBytes(it) }
+
+        /** After sign-in or sign-up: open the drive and Mail keys (made here the first time), then the drive. */
+        suspend fun start(signedIn: SignedIn, accounts: AccountClient, device: Device, servers: Servers): DriveSession {
+            val drive = accounts.productKey(signedIn, "drive") ?: random32().also { accounts.setProductKey(signedIn, "drive", it) }
+            val mail = accounts.productKey(signedIn, "mail") ?: random32().also { accounts.setProductKey(signedIn, "mail", it) }
+            return DriveSession(signedIn.session, stored(signedIn.account), drive + mail, accounts, device, servers).apply { open() }
+        }
+
+        /** Opening the app again with the keys from biometrics: a fresh session from the stored refresh token. */
+        suspend fun resume(keys: ByteArray, accounts: AccountClient, device: Device, servers: Servers): DriveSession {
+            val refresh = device.loadRefreshToken() ?: throw SignedOutException()
+            val session = try {
+                accounts.refresh(AccountSession("", refresh))
+            } catch (e: AccountServerException) {
+                if (e.status == 401) throw SignedOutException() else throw e
+            }
+            device.saveRefreshToken(session.refreshToken)
+            return DriveSession(session, stored(accounts.account(session)), keys, accounts, device, servers).apply { open() }
+        }
+    }
+}
+
+/** The stored session no longer works (signed out elsewhere, or the password changed): sign in again. */
+class SignedOutException : Exception("You were signed out. Sign in again to open your files.")

@@ -1,0 +1,768 @@
+package com.vaultspec.drive.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import com.vaultspec.drive.data.Files
+import com.vaultspec.drive.data.DriveSession
+import com.vaultspec.drive.data.Place
+import com.vaultspec.drive.data.TransferState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.vaultspec.drive.core.Entry
+import java.io.File
+import java.text.DateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.Date
+
+// ─── The open drive ──────────────────────────────────────────────────────────
+
+/** My files, folders and Trash for a signed-in drive. Names, thumbnails and files are decrypted here only. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> Unit, onSignOut: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val files = remember(live) { Files(live, context.applicationContext, scope) }
+    DisposableEffect(files) { onDispose { files.close() } }
+    BackHandler(enabled = files.place == Place.Trash || files.path.size > 1) { files.up() }
+
+    var grid by rememberSaveable { mutableStateOf(false) }
+    var menuFor by remember { mutableStateOf<Entry?>(null) }
+    var dialog by remember { mutableStateOf<Dialog?>(null) }
+    var addOpen by remember { mutableStateOf(false) }
+    var accountOpen by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<Entry?>(null) }
+    var saving by remember { mutableStateOf<Entry?>(null) }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) files.upload(uris) }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val e = saving; saving = null
+        if (uri != null && e != null) files.saveTo(e, uri)
+    }
+
+    Box(Modifier.fillMaxSize().background(Palette.background)) {
+        Column(Modifier.fillMaxSize()) {
+            TopBar(files, grid, onGrid = { grid = !grid }, onAccount = { accountOpen = true })
+            if (incoming.isNotEmpty() && files.place == Place.Files) {
+                IncomingBanner(incoming.size, files.folder.name.ifEmpty { "My files" },
+                    onUpload = { files.upload(incoming); onIncomingHandled() }, onDismiss = onIncomingHandled)
+            }
+            PullToRefreshBox(isRefreshing = files.loading && files.items.isNotEmpty(), onRefresh = { files.refresh() }, modifier = Modifier.weight(1f)) {
+                when {
+                    files.items.isEmpty() && files.loading -> Loading()
+                    files.items.isEmpty() && files.problem != null -> Problem(files.problem!!) { files.refresh() }
+                    files.items.isEmpty() -> Empty(files.place, files.path.size > 1)
+                    grid -> Grid(files, onOpen = { open(files, it) { preview = it } }, onMenu = { menuFor = it })
+                    else -> ListOf(files, onOpen = { open(files, it) { preview = it } }, onMenu = { menuFor = it })
+                }
+            }
+            Transfers(files)
+        }
+
+        if (files.place == Place.Files) {
+            Box(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = Space.lg, bottom = Space.lg + transferInset(files))) {
+                PrimaryButton("New", Lucide.Plus, { addOpen = true }, tall = true)
+            }
+        }
+
+        files.note?.let { n ->
+            Note(n, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 88.dp + transferInset(files))) { files.note = null }
+        }
+    }
+
+    if (addOpen) Sheet(onDismiss = { addOpen = false }) {
+        SheetTitle("Add to ${files.folder.name.ifEmpty { "My files" }}")
+        SheetAction(Lucide.Upload, "Upload files") { addOpen = false; pick.launch(arrayOf("*/*")) }
+        SheetAction(Lucide.FolderPlus, "New folder") { addOpen = false; dialog = Dialog.NewFolder }
+    }
+
+    menuFor?.let { e ->
+        ItemMenu(files, e, onDismiss = { menuFor = null }, onAction = { action ->
+            menuFor = null
+            when (action) {
+                ItemAction.Open -> open(files, e) { preview = it }
+                ItemAction.OpenWith -> scope.launch { openWith(context, files, e) }
+                ItemAction.Save -> { saving = e; save.launch(e.name) }
+                ItemAction.Link -> dialog = Dialog.Link(e)
+                ItemAction.ShareWith -> dialog = Dialog.ShareWith(e)
+                ItemAction.Rename -> dialog = Dialog.Rename(e)
+                ItemAction.Move -> dialog = Dialog.Move(e)
+                ItemAction.Trash -> files.trash(e)
+                ItemAction.Restore -> files.restore(e)
+            }
+        })
+    }
+
+    when (val d = dialog) {
+        Dialog.NewFolder -> NameDialog("New folder", "", "Make folder", onDismiss = { dialog = null }) { files.newFolder(it); dialog = null }
+        is Dialog.Rename -> NameDialog("Rename", d.entry.name, "Rename", onDismiss = { dialog = null }) { files.rename(d.entry, it); dialog = null }
+        is Dialog.Move -> MoveSheet(files, d.entry, onDismiss = { dialog = null }) { files.move(d.entry, it); dialog = null }
+        is Dialog.Link -> LinkSheet(files, d.entry, onDismiss = { dialog = null })
+        is Dialog.ShareWith -> ShareSheet(files, d.entry, onDismiss = { dialog = null })
+        null -> {}
+    }
+
+    if (accountOpen) AccountSheet(files, onDismiss = { accountOpen = false }, onTrash = { accountOpen = false; files.show(Place.Trash) }, onSignOut = onSignOut)
+
+    preview?.let { e -> Preview(files, e, onDismiss = { preview = null }, onOpenWith = { scope.launch { openWith(context, files, e) } }) }
+}
+
+private sealed interface Dialog {
+    data object NewFolder : Dialog
+    class Rename(val entry: Entry) : Dialog
+    class Move(val entry: Entry) : Dialog
+    class Link(val entry: Entry) : Dialog
+    class ShareWith(val entry: Entry) : Dialog
+}
+
+private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore }
+
+/** Folders open in place; images and text preview here; anything else goes to another app. */
+private fun open(files: Files, e: Entry, preview: (Entry) -> Unit) {
+    if (files.place == Place.Trash) return
+    if (e.folder) files.open(e) else preview(e)
+}
+
+/** Decrypts into the app's private cache and hands another app a read-only content link to that copy. */
+private suspend fun openWith(context: Context, files: Files, e: Entry) {
+    val f = runCatching { files.decrypted(e) }.getOrElse { files.note = Files.Note(Files.say(it)); return }
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".files", f)
+    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, e.mediaType ?: "application/octet-stream").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    runCatching { context.startActivity(Intent.createChooser(intent, "Open ${e.name}")) }
+        .onFailure { files.note = Files.Note("No app on this phone opens this kind of file.") }
+}
+
+// ─── Top bar and breadcrumbs ─────────────────────────────────────────────────
+
+@Composable
+private fun TopBar(files: Files, grid: Boolean, onGrid: () -> Unit, onAccount: () -> Unit) {
+    val p = Palette
+    Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = Space.lg).padding(top = Space.sm)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val nested = files.place == Place.Trash || files.path.size > 1
+            if (nested) IconAction(Lucide.ArrowLeft, "Back") { files.up() }
+            else Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { DriveLogo(30.dp) }
+            Spacer(Modifier.width(Space.sm))
+            Text(title(files), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                 modifier = Modifier.weight(1f).semantics { heading() })
+            IconAction(if (grid) Lucide.List else Lucide.Grid2x2, if (grid) "Show as list" else "Show as grid", onGrid)
+            Spacer(Modifier.width(Space.xs))
+            val name = files.live.account.username ?: files.live.account.active.firstOrNull() ?: ""
+            Box(Modifier.size(40.dp).clip(Pill).background(avatarTone(name)).clickable(role = Role.Button, onClick = onAccount)
+                    .semantics { contentDescription = "Account and storage" }, contentAlignment = Alignment.Center) {
+                Text(initials(name, name), color = Color.White, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        if (files.place == Place.Files && files.path.size > 2) {
+            Row(Modifier.padding(top = Space.xs).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                files.path.forEachIndexed { i, f ->
+                    if (i > 0) Icon(Lucide.ChevronRight, null, Modifier.size(14.dp), tint = p.faint)
+                    val last = i == files.path.lastIndex
+                    Text(if (i == 0) "My files" else f.name, style = MaterialTheme.typography.labelMedium,
+                         color = if (last) p.text else p.muted, maxLines = 1,
+                         modifier = Modifier.clip(Pill).clickable(enabled = !last) { files.jump(i) }.padding(horizontal = 6.dp, vertical = 6.dp))
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.sm))
+    }
+}
+
+private fun title(files: Files) = when {
+    files.place == Place.Trash -> "Trash"
+    files.path.size <= 1 -> "My files"
+    else -> files.folder.name
+}
+
+@Composable
+internal fun IconAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Box(Modifier.size(40.dp).clip(Pill).clickable(role = Role.Button, onClick = onClick).semantics { contentDescription = label },
+        contentAlignment = Alignment.Center) {
+        Icon(icon, null, Modifier.size(20.dp), tint = Palette.text)
+    }
+}
+
+// ─── Lists ───────────────────────────────────────────────────────────────────
+
+@Composable
+private fun ListOf(files: Files, onOpen: (Entry) -> Unit, onMenu: (Entry) -> Unit) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = Space.sm, end = Space.sm, bottom = 120.dp)) {
+        items(files.items, key = { it.id }) { e -> Row(files, e, onOpen, onMenu) }
+    }
+}
+
+@Composable
+private fun Row(files: Files, e: Entry, onOpen: (Entry) -> Unit, onMenu: (Entry) -> Unit) {
+    val p = Palette
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(Radius.small))
+            .clickable { if (files.place == Place.Trash) onMenu(e) else onOpen(e) }.padding(horizontal = Space.sm),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(p.surface), contentAlignment = Alignment.Center) {
+            val bmp = thumbnail(files, e)
+            if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else { val l = look(e); Icon(l.icon, null, Modifier.size(22.dp), tint = l.tint()) }
+        }
+        Spacer(Modifier.width(Space.md))
+        Column(Modifier.weight(1f)) {
+            Text(e.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (files.links.containsKey(e.id)) { Icon(Lucide.Link2, "Has a link", Modifier.size(13.dp), tint = p.accentText); Spacer(Modifier.width(4.dp)) }
+                Text(detail(e), style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1)
+            }
+        }
+        IconAction(Lucide.EllipsisVertical, "More for ${e.name}") { onMenu(e) }
+    }
+}
+
+@Composable
+private fun Grid(files: Files, onOpen: (Entry) -> Unit, onMenu: (Entry) -> Unit) {
+    val p = Palette
+    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = Space.lg, end = Space.lg, bottom = 120.dp),
+        horizontalArrangement = Arrangement.spacedBy(Space.md), verticalArrangement = Arrangement.spacedBy(Space.md)) {
+        items(files.items, key = { it.id }) { e ->
+            Column(Modifier.clip(RoundedCornerShape(Radius.small)).border(1.dp, p.outline, RoundedCornerShape(Radius.small))
+                    .clickable { if (files.place == Place.Trash) onMenu(e) else onOpen(e) }) {
+                Box(Modifier.fillMaxWidth().aspectRatio(4f / 3f).background(p.surface), contentAlignment = Alignment.Center) {
+                    val bmp = thumbnail(files, e)
+                    if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    else { val l = look(e); Icon(l.icon, null, Modifier.size(36.dp), tint = l.tint()) }
+                }
+                Row(Modifier.padding(start = Space.md), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(vertical = Space.sm)) {
+                        Text(e.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(detail(e), style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1)
+                    }
+                    IconAction(Lucide.EllipsisVertical, "More for ${e.name}") { onMenu(e) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun thumbnail(files: Files, e: Entry): Bitmap? {
+    if (e.folder || !e.hasThumbnail) return null
+    val bmp by produceState(files.cachedThumbnail(e), e.revisionId) { if (value == null) value = files.thumbnail(e) }
+    return bmp
+}
+
+private fun detail(e: Entry): String {
+    val date = whenText(e.modifiedMs ?: e.updatedMs ?: 0)
+    return if (e.folder) date else "${bytes(e.size)} · $date"
+}
+
+/** Sizes the way the web writes them. */
+fun bytes(n: Long): String {
+    if (n < 1024) return "$n B"
+    val units = listOf("KB", "MB", "GB", "TB")
+    var v = n.toDouble(); var i = -1
+    do { v /= 1024; i++ } while (v >= 1024 && i < units.lastIndex)
+    val s = if (v >= 10) Math.round(v).toString() else String.format(java.util.Locale.ROOT, "%.1f", v).removeSuffix(".0")
+    return "$s ${units[i]}"
+}
+
+private fun whenText(ms: Long): String {
+    if (ms <= 0) return ""
+    val zone = ZoneId.systemDefault()
+    val day = Instant.ofEpochMilli(ms).atZone(zone).toLocalDate()
+    val today = LocalDate.now(zone)
+    return when {
+        day == today -> DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
+        day.year == today.year -> day.format(java.time.format.DateTimeFormatter.ofPattern("d MMM"))
+        else -> day.format(java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy"))
+    }
+}
+
+/** The type icon and colour, as on the web (bits.tsx). */
+private class Look(val icon: ImageVector, val color: Color?) {
+    @Composable fun tint() = color ?: Palette.muted
+}
+
+@Composable
+private fun look(e: Entry): Look {
+    if (e.folder) return Look(Lucide.FolderClosed, if (Palette.dark) Color(0xFF45C4B0) else Color(0xFF13998A))
+    val t = e.mediaType ?: ""
+    return when {
+        t.startsWith("image/") -> Look(Lucide.FileImage, Color(0xFFE07B39))
+        t.startsWith("video/") -> Look(Lucide.FileVideo, Color(0xFF9B6DFF))
+        t.startsWith("audio/") -> Look(Lucide.Music, Color(0xFFE2445C))
+        t == "application/pdf" -> Look(Lucide.FileText, Color(0xFFE5484D))
+        "spreadsheet" in t || "csv" in t -> Look(Lucide.FileSpreadsheet, Color(0xFF30A46C))
+        "zip" in t || "compressed" in t -> Look(Lucide.FileArchive, Color(0xFFA18072))
+        t.startsWith("text/") || "word" in t -> Look(Lucide.FileText, Color(0xFF3E8BFF))
+        else -> Look(Lucide.File, null)
+    }
+}
+
+// ─── Empty, loading, problems ────────────────────────────────────────────────
+
+@Composable
+private fun Loading() {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text("Opening…", style = MaterialTheme.typography.bodyMedium, color = Palette.muted)
+    }
+}
+
+@Composable
+private fun Problem(text: String, onRetry: () -> Unit) {
+    CenterNote(Lucide.CloudOff, "Couldn't load this folder", text) {
+        SecondaryButton("Try again", Lucide.RotateCw, onRetry)
+    }
+}
+
+@Composable
+private fun Empty(place: Place, nested: Boolean) {
+    when {
+        place == Place.Trash -> CenterNote(Lucide.Trash2, "Trash is empty", "Things you remove wait here for 30 days, then they're deleted for good.")
+        nested -> CenterNote(Lucide.FolderClosed, "This folder is empty", "Tap New to upload files or make a folder here.")
+        else -> CenterNote(Lucide.Lock, "Nothing here yet", "Files you upload are encrypted on this phone first. Only your devices can open them.")
+    }
+}
+
+@Composable
+private fun CenterNote(icon: ImageVector, title: String, text: String, action: @Composable () -> Unit = {}) {
+    // A LazyColumn so pull to refresh still works on an empty folder
+    LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        item {
+            Column(Modifier.padding(Space.xxl), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.size(56.dp).clip(Pill).background(Palette.surface), contentAlignment = Alignment.Center) {
+                    Icon(icon, null, Modifier.size(24.dp), tint = Palette.accentText)
+                }
+                Spacer(Modifier.height(Space.lg))
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(Space.xs))
+                Text(text, style = MaterialTheme.typography.bodyMedium, color = Palette.muted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                Spacer(Modifier.height(Space.lg))
+                action()
+            }
+        }
+    }
+}
+
+@Composable
+private fun IncomingBanner(count: Int, folder: String, onUpload: () -> Unit, onDismiss: () -> Unit) {
+    val p = Palette
+    Row(Modifier.padding(horizontal = Space.lg, vertical = Space.xs).fillMaxWidth().clip(RoundedCornerShape(Radius.small))
+            .background(p.surface).border(1.dp, p.outline, RoundedCornerShape(Radius.small)).padding(start = Space.lg, end = Space.xs, top = Space.xs, bottom = Space.xs),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(if (count == 1) "1 shared file ready" else "$count shared files ready", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        TextButton(onClick = onDismiss) { Text("Not now", color = p.muted) }
+        TextButton(onClick = onUpload) { Text("Upload to $folder", color = p.accentText, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    }
+}
+
+// ─── Transfers and notes ─────────────────────────────────────────────────────
+
+private fun transferInset(files: Files) = (files.transfers.size.coerceAtMost(3) * 56).dp
+
+@Composable
+private fun Transfers(files: Files) {
+    if (files.transfers.isEmpty()) return
+    val p = Palette
+    Column(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding().padding(vertical = Space.xs)) {
+        files.transfers.take(3).forEach { t -> TransferRow(t) { files.dismiss(t) } }
+        if (files.transfers.size > 3) Text("and ${files.transfers.size - 3} more", style = MaterialTheme.typography.bodySmall, color = p.muted,
+                                           modifier = Modifier.padding(horizontal = Space.lg))
+    }
+}
+
+@Composable
+private fun TransferRow(t: TransferState, onCancel: () -> Unit) {
+    val p = Palette
+    Row(Modifier.fillMaxWidth().height(56.dp).padding(start = Space.lg, end = Space.xs), verticalAlignment = Alignment.CenterVertically) {
+        Icon(if (t.upload) Lucide.Upload else Lucide.Download, null, Modifier.size(18.dp), tint = if (t.failed != null) p.danger else p.accentText)
+        Spacer(Modifier.width(Space.md))
+        Column(Modifier.weight(1f)) {
+            Text(t.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (t.failed != null) Text(t.failed!!, style = MaterialTheme.typography.bodySmall, color = p.danger, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            else {
+                Spacer(Modifier.height(6.dp))
+                val frac = if (t.total > 0) (t.done.toFloat() / t.total).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(4.dp).clip(Pill), color = p.accent, trackColor = p.outline,
+                                        drawStopIndicator = {})
+            }
+        }
+        IconAction(Lucide.X, if (t.failed != null) "Dismiss" else "Cancel ${if (t.upload) "upload" else "download"}", onCancel)
+    }
+}
+
+@Composable
+private fun Note(note: Files.Note, modifier: Modifier, onDone: () -> Unit) {
+    LaunchedEffect(note) { delay(if (note.undo != null) 6000 else 3500); onDone() }
+    val p = Palette
+    Row(modifier.padding(horizontal = Space.lg).clip(Pill).background(if (p.dark) p.raised else Color(0xFF1B1D24))
+            .padding(start = Space.lg, end = Space.xs).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(note.text, color = Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+             modifier = Modifier.weight(1f, fill = false).padding(end = Space.sm))
+        if (note.undo != null) TextButton(onClick = { note.undo.invoke(); onDone() }) { Text("Undo", color = Color(0xFF45D7BD)) }
+        else Spacer(Modifier.width(Space.sm))
+    }
+}
+
+// ─── Sheets ──────────────────────────────────────────────────────────────────
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Sheet(onDismiss: () -> Unit, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Palette.raised) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = Space.lg), content = content)
+    }
+}
+
+@Composable
+private fun SheetTitle(text: String, sub: String? = null) {
+    Column(Modifier.padding(horizontal = Space.xl).padding(bottom = Space.sm)) {
+        Text(text, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+    }
+}
+
+@Composable
+private fun SheetAction(icon: ImageVector, label: String, danger: Boolean = false, onClick: () -> Unit) {
+    val ink = if (danger) Palette.danger else Palette.text
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(role = Role.Button, onClick = onClick).padding(horizontal = Space.xl),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(20.dp), tint = ink)
+        Spacer(Modifier.width(Space.lg))
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = ink)
+    }
+}
+
+@Composable
+private fun ItemMenu(files: Files, e: Entry, onDismiss: () -> Unit, onAction: (ItemAction) -> Unit) {
+    Sheet(onDismiss) {
+        SheetTitle(e.name, detail(e))
+        if (files.place == Place.Trash) {
+            SheetAction(Lucide.RotateCcw, "Restore") { onAction(ItemAction.Restore) }
+            return@Sheet
+        }
+        if (e.folder) SheetAction(Lucide.FolderClosed, "Open") { onAction(ItemAction.Open) }
+        else {
+            SheetAction(Lucide.Eye, "Preview") { onAction(ItemAction.Open) }
+            SheetAction(Lucide.Share2, "Open in another app") { onAction(ItemAction.OpenWith) }
+            SheetAction(Lucide.Download, "Save to this phone") { onAction(ItemAction.Save) }
+        }
+        SheetAction(Lucide.Link2, if (files.links.containsKey(e.id)) "Link" else "Get a link") { onAction(ItemAction.Link) }
+        SheetAction(Lucide.Users, "Share with a VaultSpec address") { onAction(ItemAction.ShareWith) }
+        SheetAction(Lucide.Pencil, "Rename") { onAction(ItemAction.Rename) }
+        SheetAction(Lucide.FolderInput, "Move to…") { onAction(ItemAction.Move) }
+        SheetAction(Lucide.Trash2, "Move to Trash", danger = true) { onAction(ItemAction.Trash) }
+    }
+}
+
+@Composable
+private fun NameDialog(title: String, initial: String, action: String, onDismiss: () -> Unit, onDone: (String) -> Unit) {
+    var name by remember { mutableStateOf(initial) }
+    val ok = name.isNotBlank() && '/' !in name && name.trim() != initial
+    AlertDialog(onDismissRequest = onDismiss, containerColor = Palette.raised,
+        title = { Text(title) },
+        text = { Input(name, { name = it.take(255) }, placeholder = "Name", label = "Name") },
+        confirmButton = { TextButton(onClick = { if (ok) onDone(name) }, enabled = ok) { Text(action, color = if (ok) Palette.accentText else Palette.faint) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Palette.muted) } })
+}
+
+/** Picks a folder, starting at My files; the item itself and folders inside it can't be chosen. */
+@Composable
+private fun MoveSheet(files: Files, e: Entry, onDismiss: () -> Unit, onMove: (Entry) -> Unit) {
+    val trail = remember { androidx.compose.runtime.mutableStateListOf(files.live.root) }
+    val here = trail.last()
+    val folders by produceState<List<Entry>?>(null, here.id) { value = runCatching { files.foldersIn(here.id) }.getOrDefault(emptyList()) }
+    Sheet(onDismiss) {
+        SheetTitle("Move ${e.name}", if (trail.size == 1) "My files" else trail.drop(1).joinToString(" / ") { it.name })
+        if (trail.size > 1) SheetAction(Lucide.FolderUp, "Up one folder") { trail.removeAt(trail.lastIndex) }
+        LazyColumn(Modifier.heightIn(max = 360.dp)) {
+            items(folders.orEmpty().filter { it.id != e.id }, key = { it.id }) { f ->
+                SheetAction(Lucide.FolderClosed, f.name) { trail.add(f) }
+            }
+        }
+        if (folders?.isEmpty() == true) Text("No folders here", style = MaterialTheme.typography.bodyMedium, color = Palette.muted,
+                                              modifier = Modifier.padding(horizontal = Space.xl, vertical = Space.md))
+        Spacer(Modifier.height(Space.md))
+        val same = here.id == e.parentId
+        PrimaryButton(if (same) "Already here" else "Move here", null, { if (!same) onMove(here) },
+                      Modifier.padding(horizontal = Space.xl).fillMaxWidth(), enabled = !same)
+    }
+}
+
+@Composable
+private fun LinkSheet(files: Files, e: Entry, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(files.links[e.id]?.url) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var password by remember { mutableStateOf("") }
+    Sheet(onDismiss) {
+        SheetTitle(if (url == null) "Get a link" else "Link to ${e.name}")
+        Column(Modifier.padding(horizontal = Space.xl)) {
+            Text("Anyone with the link can open ${if (e.folder) "this folder" else "this file"}. The key is in the part of the link after #, which never reaches VaultSpec's servers.",
+                 style = MaterialTheme.typography.bodyMedium, color = Palette.muted)
+            Spacer(Modifier.height(Space.lg))
+            if (url == null) {
+                Input(password, { password = it }, placeholder = "Password (optional)", secret = true, label = "Link password")
+                Spacer(Modifier.height(Space.md))
+                PrimaryButton(if (busy) "Making the link…" else "Make link", Lucide.Link2, {
+                    if (busy) return@PrimaryButton
+                    busy = true; error = null
+                    scope.launch {
+                        runCatching { files.linkFor(e, password.ifEmpty { null }) }.onSuccess { url = it }.onFailure { error = Files.say(it) }
+                        busy = false
+                    }
+                }, Modifier.fillMaxWidth())
+            } else {
+                Text(url!!, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(Radius.small)).background(Palette.surface).padding(Space.md))
+                Spacer(Modifier.height(Space.md))
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                    SecondaryButton("Copy", Lucide.Copy, { copy(context, url!!); files.note = Files.Note("Link copied") }, Modifier.weight(1f))
+                    SecondaryButton("Share", Lucide.Share2, {
+                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url), null))
+                    }, Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(Space.sm))
+                SecondaryButton("Remove link", Lucide.X, {
+                    scope.launch { runCatching { files.removeLink(e) }.onSuccess { onDismiss(); files.note = Files.Note("Link removed") }.onFailure { error = Files.say(it) } }
+                }, Modifier.fillMaxWidth(), danger = true)
+            }
+            error?.let { Spacer(Modifier.height(Space.sm)); Text(it, color = Palette.danger, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+
+@Composable
+private fun ShareSheet(files: Files, e: Entry, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var address by remember { mutableStateOf("") }
+    var edit by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val ok = Regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$").matches(address.trim())
+    Sheet(onDismiss) {
+        SheetTitle("Share ${e.name}")
+        Column(Modifier.padding(horizontal = Space.xl)) {
+            Text("The key is sealed to their VaultSpec address on this phone. They see it under Shared with me.",
+                 style = MaterialTheme.typography.bodyMedium, color = Palette.muted)
+            Spacer(Modifier.height(Space.lg))
+            Input(address, { address = it.trim() }, placeholder = "name@vaultspec.me", type = androidx.compose.ui.text.input.KeyboardType.Email, label = "VaultSpec address")
+            Spacer(Modifier.height(Space.md))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Can edit", style = MaterialTheme.typography.bodyLarge)
+                    Text(if (edit) "They can add, rename and replace files" else "They can view and download", style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+                }
+                Switch(edit, { edit = it }, colors = SwitchDefaults.colors(checkedTrackColor = Palette.accent))
+            }
+            Spacer(Modifier.height(Space.lg))
+            PrimaryButton(if (busy) "Sharing…" else "Share", Lucide.Users, {
+                if (!ok || busy) return@PrimaryButton
+                busy = true; error = null
+                scope.launch {
+                    runCatching { files.shareWith(e, address.trim().lowercase(), edit) }
+                        .onSuccess { onDismiss(); files.note = Files.Note("Shared with ${address.trim()}") }
+                        .onFailure { error = Files.say(it) }
+                    busy = false
+                }
+            }, Modifier.fillMaxWidth(), enabled = ok)
+            error?.let { Spacer(Modifier.height(Space.sm)); Text(it, color = Palette.danger, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+
+@Composable
+private fun AccountSheet(files: Files, onDismiss: () -> Unit, onTrash: () -> Unit, onSignOut: () -> Unit) {
+    val p = Palette
+    var confirm by remember { mutableStateOf(false) }
+    Sheet(onDismiss) {
+        val a = files.live.account
+        SheetTitle(a.username ?: a.active.firstOrNull() ?: "", a.active.firstOrNull()?.takeIf { a.username != null })
+        files.storage?.let { s ->
+            Column(Modifier.padding(horizontal = Space.xl, vertical = Space.sm)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("Storage", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                    Text("${bytes(s.used)} of ${bytes(s.limit)}", style = MaterialTheme.typography.bodySmall, color = p.muted)
+                }
+                Spacer(Modifier.height(Space.sm))
+                val frac = if (s.limit > 0) (s.used.toFloat() / s.limit).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(Pill),
+                                        color = if (frac > 0.9f) p.danger else p.accent, trackColor = p.outline, drawStopIndicator = {})
+                Spacer(Modifier.height(Space.xs))
+                Text("Shared with Mail. Trash and older versions count too.", style = MaterialTheme.typography.bodySmall, color = p.muted)
+            }
+            Spacer(Modifier.height(Space.sm))
+        }
+        SheetAction(Lucide.Trash2, "Trash", onClick = onTrash)
+        ThemeRow()
+        SheetAction(Lucide.LogOut, "Sign out of this phone", danger = true) { confirm = true }
+    }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, containerColor = p.raised,
+        title = { Text("Sign out?") },
+        text = { Text("Your keys and the copies kept on this phone are erased. Your files stay in your drive.") },
+        confirmButton = { TextButton(onClick = { confirm = false; onDismiss(); onSignOut() }) { Text("Sign out", color = p.danger) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel", color = p.muted) } })
+}
+
+@Composable
+private fun ThemeRow() {
+    val context = LocalContext.current
+    val choice = Appearance.mode(context).value
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = Space.xl), verticalAlignment = Alignment.CenterVertically) {
+        Icon(if (Palette.dark) Lucide.Moon else Lucide.Sun, null, Modifier.size(20.dp), tint = Palette.text)
+        Spacer(Modifier.width(Space.lg))
+        Text("Theme", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        listOf(Appearance.SYSTEM to "Auto", Appearance.LIGHT to "Light", Appearance.DARK to "Dark").forEach { (v, label) ->
+            val on = choice == v
+            Text(label, style = MaterialTheme.typography.labelMedium, color = if (on) Palette.onAccent else Palette.muted,
+                 modifier = Modifier.padding(start = 4.dp).clip(Pill).background(if (on) Palette.accent else Color.Transparent)
+                     .clickable(role = Role.RadioButton) { Appearance.set(context, v) }.padding(horizontal = 10.dp, vertical = 6.dp))
+        }
+    }
+}
+
+// ─── Preview ─────────────────────────────────────────────────────────────────
+
+/** Images and short text files show here, decrypted into memory; anything else offers another app. */
+@Composable
+private fun Preview(files: Files, e: Entry, onDismiss: () -> Unit, onOpenWith: () -> Unit) {
+    val t = e.mediaType ?: ""
+    val image = t.startsWith("image/") && t != "image/svg+xml"
+    val text = t.startsWith("text/") || t == "application/json"
+    class Failed(val text: String)
+    val content by produceState<Any?>(null, e.id) {
+        value = runCatching {
+            val f = files.decrypted(e)
+            withContext(Dispatchers.IO) {
+                when {
+                    image -> decodeScaled(f)
+                    text -> f.inputStream().use { String(it.readNBytes(256 * 1024)) }
+                    else -> f
+                }
+            }
+        }.getOrElse { Failed(Files.say(it)) }
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Column(Modifier.fillMaxSize().background(if (image) Color.Black else Palette.background).statusBarsPadding().navigationBarsPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = Space.sm, vertical = Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalDriveColors provides if (image) DarkColors else Palette) {
+                    IconAction(Lucide.X, "Close", onDismiss)
+                    Text(e.name, style = MaterialTheme.typography.titleMedium, color = if (image) Color.White else Palette.text,
+                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(horizontal = Space.sm))
+                    IconAction(Lucide.Share2, "Open in another app", onOpenWith)
+                }
+            }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                when (val c = content) {
+                    null -> Text("Decrypting…", color = if (image) Color.White.copy(alpha = 0.7f) else Palette.muted)
+                    is Bitmap -> Image(c.asImageBitmap(), e.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    is Failed -> Text(c.text, color = if (image) Color.White.copy(alpha = 0.7f) else Palette.muted, modifier = Modifier.padding(Space.xl))
+                    is String -> LazyColumn(Modifier.fillMaxSize().padding(horizontal = Space.lg)) {
+                        item { Text(c, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)) }
+                    }
+                    is File -> Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(Space.xl)) {
+                        val l = look(e)
+                        Icon(l.icon, null, Modifier.size(56.dp), tint = l.tint())
+                        Spacer(Modifier.height(Space.lg))
+                        Text(e.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(bytes(e.size), style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+                        Spacer(Modifier.height(Space.xl))
+                        PrimaryButton("Open in another app", Lucide.Share2, onOpenWith)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Decodes a photo no bigger than the screen needs, turned the way the camera meant. */
+private fun decodeScaled(f: File): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(f.path, bounds)
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
+    val bmp = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    val rotation = runCatching { androidx.exifinterface.media.ExifInterface(f.path).rotationDegrees }.getOrDefault(0)
+    if (rotation == 0) return bmp
+    return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }, true)
+}
+
+private fun copy(context: Context, text: String) {
+    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Link", text))
+}

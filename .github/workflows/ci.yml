@@ -1,0 +1,50 @@
+# Builds drive-core for Android, then a debug build and a shrunk release build (unsigned), on every pull request and
+# push to main. Until drive-core publishes pinned releases, CI builds its main branch.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # "edited" too: pointing a pull request at another base changes what would be merged
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Tests and builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: VaultSpec/drive-core
+          path: drive-core
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Drive core for Android
+        run: |
+          cargo install cargo-ndk --locked
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" ./drive-core/build-android.sh
+          echo "drive.core.dir=$PWD/drive-core/dist/android/vaultspec-drive-core" >> local.properties
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      # Also checks that gradle-wrapper.jar is a genuine one
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Debug build
+        run: ./gradlew --console=plain assembleDebug
+      # R8 can break what the debug build doesn't
+      - name: Release build
+        if: ${{ !cancelled() }}
+        run: ./gradlew --console=plain assembleRelease
