@@ -172,7 +172,7 @@ class Files(val live: DriveSession, private val context: Context, private val sc
                     // Reached: My files is known now, so load again from the top, and catch the offline copies up
                     loadJob = null; refresh(); refreshOffline()
                 } else {
-                    items = emptyList(); problem = "You're offline. Files kept on this phone are in Offline."; loading = false
+                    items = emptyList(); problem = "You're offline. Files kept on this ${DeviceKind.noun} are in Offline."; loading = false
                 }
                 return@launch
             }
@@ -231,7 +231,7 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     fun removeOffline(e: Entry) {
         live.offline.unpin(e.id)
         offlineIds = live.offline.files.map { it.id }.toSet() + live.offline.pins.map { it.id }
-        note = Note("${e.name} removed from this phone")
+        note = Note("${e.name} removed from this ${DeviceKind.noun}")
         if (place == Place.Offline) refresh()
     }
 

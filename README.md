@@ -12,7 +12,9 @@ What it does so far:
 
 - **Phase A4 (part):** version history and search. A file's menu lists its versions (the newest 25 are kept): open an older one, make it current, delete it (your own files), or upload a new version. Search matches names on the phone after decrypting them, so nothing typed is sent; it walks the place, or the folder open, folder by folder, reusing folders already read. In Offline it matches what's kept.
 
-Tablet and foldable layouts and the Play listing come next (rest of A4).
+- **Phase A4 (part):** tablets and foldables. The layout follows the window's width, not the device: a bottom bar on phones, a rail from 600 dp, a sidebar with Trash and storage from 1200 dp, and from 840 dp a file opens beside the list. On a foldable held like a book the two panes meet at the hinge; half open on a table, a photo stays above the fold. Text says "tablet" on tablets.
+
+The Play listing comes next (rest of A4).
 
 ## What's here
 

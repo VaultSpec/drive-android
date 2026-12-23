@@ -1,5 +1,6 @@
 package com.vaultspec.drive.ui
 
+import com.vaultspec.drive.data.DeviceKind
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -122,7 +123,7 @@ private fun Welcome(model: AccountModel) {
         Spacer(Modifier.height(Space.sm))
         Text("Your files. Readable only by you.", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.semantics { heading() })
         Spacer(Modifier.height(Space.md))
-        Text("Files, folder names and photos are encrypted on this phone with post-quantum keys before they leave it. Only your devices can open them.",
+        Text("Files, folder names and photos are encrypted on this ${DeviceKind.noun} with post-quantum keys before they leave it. Only your devices can open them.",
              style = MaterialTheme.typography.bodyLarge, color = Palette.muted)
         Spacer(Modifier.height(40.dp))
         PrimaryButton("Create your address", null, { model.go(Screen.SignUp) }, Modifier.fillMaxWidth(), tall = true)
@@ -198,7 +199,7 @@ private fun SignUp(model: AccountModel) {
 
     val submit = { work.run(busyText = "Making your keys…") { model.signUp(name, domain, password, confirm) } }
     AuthPage(onBack = { model.go(Screen.Welcome) }) {
-        Title("Create your address", "One VaultSpec account for Drive, Mail, Pass and Authenticator. Your keys are made on this phone.")
+        Title("Create your address", "One VaultSpec account for Drive, Mail, Pass and Authenticator. Your keys are made on this ${DeviceKind.noun}.")
         Label("Username")
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) {
@@ -283,13 +284,13 @@ private fun OfferBiometrics(model: AccountModel, screen: Screen.OfferBiometrics)
         }
         Spacer(Modifier.height(Space.xl))
         Title("Open Drive with your fingerprint or face?",
-              "Your drive keys are locked on this phone with a key kept in its secure hardware, which only your fingerprint or face can use. Without it, Drive asks for your password each time it opens.")
+              "Your drive keys are locked on this ${DeviceKind.noun} with a key kept in its secure hardware, which only your fingerprint or face can use. Without it, Drive asks for your password each time it opens.")
         ErrorText(error)
         PrimaryButton("Use fingerprint or face", Lucide.FingerprintPattern, {
             error = null
             runCatching { model.biometricEnrolCipher() }.onSuccess { cipher ->
                 authenticate(activity, cipher, "Turn on biometric unlock") { model.enableBiometrics(screen.live, it) }
-            }.onFailure { error = "This phone couldn't set that up. You can keep using your password." }
+            }.onFailure { error = "This ${DeviceKind.noun} couldn't set that up. You can keep using your password." }
         }, Modifier.fillMaxWidth(), tall = true)
         Spacer(Modifier.height(Space.md))
         SecondaryButton("Not now", null, { model.declineBiometrics(screen.live) }, Modifier.fillMaxWidth().heightIn(min = 56.dp))
@@ -303,7 +304,7 @@ private fun Locked(model: AccountModel, screen: Screen.Locked) {
     val work = rememberWork()
     val scope = rememberCoroutineScope()
     fun biometric() {
-        val cipher = model.biometricUnlockCipher() ?: run { work.error = "Biometric unlock was turned off on this phone. Use your password."; return }
+        val cipher = model.biometricUnlockCipher() ?: run { work.error = "Biometric unlock was turned off on this ${DeviceKind.noun}. Use your password."; return }
         authenticate(activity, cipher, "Open VaultSpec Drive") { c -> work.run { model.unlockWithBiometrics(c) } }
     }
     LaunchedEffect(Unit) { if (screen.biometrics) biometric() }
@@ -319,7 +320,7 @@ private fun Locked(model: AccountModel, screen: Screen.Locked) {
         Text(buildAnnotatedString {
             append("Signed in as ")
             withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = Palette.text)) { append(screen.name) }
-            append(". Unlock to open your files on this phone.")
+            append(". Unlock to open your files on this ${DeviceKind.noun}.")
         }, style = MaterialTheme.typography.bodyMedium, color = Palette.muted)
         Spacer(Modifier.height(Space.lg))
         if (screen.biometrics) {

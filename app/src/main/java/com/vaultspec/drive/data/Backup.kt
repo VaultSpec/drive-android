@@ -192,6 +192,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     private companion object { val running = java.util.concurrent.atomic.AtomicBoolean(false) }
 
     override suspend fun doWork(): Result {
+        DeviceKind.init(applicationContext)
         // The hourly job and the one a new photo starts can overlap; one pass at a time
         if (!running.compareAndSet(false, true)) return Result.success()
         try { return withContext(Dispatchers.IO) { pass() } } finally { running.set(false) }
@@ -210,7 +211,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val stateFile = Backup.stateFile(context, account.id)
         val state = Backup.State.load(stateFile)
         val waiting = runCatching { Backup.camera(resolver) }.getOrElse {
-            device.backupProblem = "Drive can't see your photos. Allow access to photos and videos in the phone's settings."
+            device.backupProblem = "Drive can't see your photos. Allow access to photos and videos in the ${DeviceKind.noun}'s settings."
             return Result.success()
         }.filter { it.id.toString() !in state.ids }
         if (waiting.isEmpty()) { device.backupProblem = null; return Result.success() }
@@ -264,7 +265,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             return Result.retry()
         } catch (e: DriveException.SignedOut) {
             Backup.turnOff(context)
-            device.backupProblem = "Photo backup stopped because this phone was signed out."
+            device.backupProblem = "Photo backup stopped because this ${DeviceKind.noun} was signed out."
             return Result.failure()
         } catch (e: DriveException) {
             // The folder was trashed or its keys changed: the next unlock makes a new grant (Backup.setUp)
@@ -293,6 +294,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 /** Fires when the photo library changes: starts a pass and watches again. */
 class BackupWatchWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
+        DeviceKind.init(applicationContext)
         if (!Device(applicationContext).backupOn) return Result.success()
         Backup.runNow(applicationContext)
         Backup.watch(applicationContext, ExistingWorkPolicy.APPEND_OR_REPLACE)

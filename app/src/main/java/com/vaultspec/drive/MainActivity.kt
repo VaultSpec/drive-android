@@ -33,6 +33,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        com.vaultspec.drive.data.DeviceKind.init(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         ProcessLifecycleOwner.get().lifecycle.addObserver(appVisibility)

@@ -137,6 +137,8 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     // Image previews from decrypted files
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    // Hinge and posture on foldables
+    implementation("androidx.window:window:1.3.0")
     // The account library's and the Drive core's bindings call Rust through JNA
     implementation("net.java.dev.jna:jna:5.17.0@aar")
 
