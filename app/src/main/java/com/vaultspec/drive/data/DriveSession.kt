@@ -30,7 +30,7 @@ class DriveSession private constructor(
     /** The drive key then the Mail key. In memory while unlocked; on disk only behind biometrics. */
     internal val keys: ByteArray,
     private val accounts: AccountClient,
-    private val device: Device,
+    internal val device: Device,
     servers: Servers,
 ) {
     @Volatile var session = session
@@ -56,7 +56,7 @@ class DriveSession private constructor(
         override fun accessToken(): String = session.accessToken
         override fun renew(): String = runBlocking {
             try {
-                accounts.refresh(session).also { session = it; device.saveRefreshToken(it.refreshToken) }.accessToken
+                renewShared(accounts, device).also { session = it }.accessToken
             } catch (e: AccountServerException) {
                 throw DriveException.SignedOut()
             } catch (e: java.io.IOException) {
@@ -76,8 +76,7 @@ class DriveSession private constructor(
         if (root != null) return true
         return runCatching {
             if (session.accessToken.isEmpty()) {
-                session = accounts.refresh(session)
-                device.saveRefreshToken(session.refreshToken)
+                session = withContext(Dispatchers.IO) { renewShared(accounts, device) }
                 account = stored(accounts.account(session))
             }
             open()
@@ -86,7 +85,8 @@ class DriveSession private constructor(
 
     /** Signs this phone out: the session ends at Cloud, and the keys and everything stored here are erased. */
     suspend fun signOut() {
-        runCatching { accounts.signOut(session) }
+        // The stored refresh token is the newest (photo backup may have renewed it since this session started)
+        runCatching { accounts.signOut(AccountSession(session.accessToken, device.loadRefreshToken() ?: session.refreshToken)) }
         forget()
         device.eraseAll()
     }
@@ -98,6 +98,17 @@ class DriveSession private constructor(
     }
 
     companion object {
+        private val renewing = Any()
+
+        /**
+         * A fresh session from the stored refresh token. Cloud rotates refresh tokens and each works once, and the open
+         * app and photo backup both renew, so they take turns and always start from the newest one stored.
+         */
+        fun renewShared(accounts: AccountClient, device: Device): AccountSession = synchronized(renewing) {
+            val refresh = device.loadRefreshToken() ?: throw AccountServerException(401, "unauthorized", "Sign in again.")
+            runBlocking { accounts.refresh(AccountSession("", refresh)) }.also { device.saveRefreshToken(it.refreshToken) }
+        }
+
         private fun stored(a: VaultSpecAccount) = StoredAccount(a.id, a.username,
             a.addresses.map { StoredAddress(it.id, it.address.lowercase(), it.active, it.main) })
 
@@ -117,14 +128,13 @@ class DriveSession private constructor(
         suspend fun resume(keys: ByteArray, accounts: AccountClient, device: Device, servers: Servers): DriveSession {
             val refresh = device.loadRefreshToken() ?: throw SignedOutException()
             val session = try {
-                accounts.refresh(AccountSession("", refresh))
+                withContext(Dispatchers.IO) { renewShared(accounts, device) }
             } catch (e: AccountServerException) {
                 if (e.status == 401) throw SignedOutException() else throw e
             } catch (e: java.io.IOException) {
                 val known = device.loadAccount() ?: throw e
                 return DriveSession(AccountSession("", refresh), known, keys, accounts, device, servers)
             }
-            device.saveRefreshToken(session.refreshToken)
             val live = DriveSession(session, stored(accounts.account(session)), keys, accounts, device, servers)
             try { live.open() } catch (e: DriveException.Offline) { /* opens offline; reconnect() tries again */ }
             return live

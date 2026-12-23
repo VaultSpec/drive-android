@@ -8,7 +8,9 @@ Where it is in [the Android plan](https://github.com/VaultSpec/vaultspec-drive/b
 
 - **Phase A2:** offline files and Shared with me. Any file or folder can be kept on the phone, still encrypted, and opens without a connection after fingerprint or face unlock. Things shared with your VaultSpec address open like your own folders, can be kept offline, and can be left.
 
-Photo backup comes next.
+- **Phase A3:** photo backup. Off until turned on; photos and videos from the camera go into Camera uploads, encrypted on the phone, on Wi-Fi (or mobile data if allowed), even while Drive is locked. For that the phone keeps only the Camera uploads folder's key and the signing keys, in a Keystore key; turning backup off deletes them.
+
+Version history and search come next (A4).
 
 ## What's here
 
@@ -16,6 +18,7 @@ Photo backup comes next.
 |---|---|
 | `data/DriveSession.kt` | A signed-in drive: opens the account's "drive" and "mail" keys (made the first time), then hands them to the Drive core |
 | `data/Files.kt` | The open drive's state: My files, Shared with me, Offline and Trash, transfers, thumbnails, and every action on files |
+| `data/Backup.kt` | Photo backup: the WorkManager jobs, the camera's photos and what's backed up, and the narrow keys it runs with |
 | `data/Offline.kt` | Offline copies: each file kept as the server stores it (encrypted), with the names and keys sealed by the drive key |
 | `data/Device.kt` | What the phone keeps: the refresh token under an Android Keystore key, and the keys only under a Keystore key that needs a fingerprint or face |
 | `ui/` | Theme (the VaultSpec app tokens with Drive's teal), Lucide icons, the Drive logo, sign-in and unlock (`Auth.kt`, `Account.kt`), the files screen (`FilesApp.kt`) |

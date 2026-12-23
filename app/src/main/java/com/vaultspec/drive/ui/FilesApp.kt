@@ -52,6 +52,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -76,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.vaultspec.drive.data.Files
+import com.vaultspec.drive.data.Backup
 import com.vaultspec.drive.data.DriveSession
 import com.vaultspec.drive.data.Place
 import com.vaultspec.drive.data.TransferState
@@ -108,6 +110,7 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
     var dialog by remember { mutableStateOf<Dialog?>(null) }
     var addOpen by remember { mutableStateOf(false) }
     var accountOpen by remember { mutableStateOf(false) }
+    var backupOpen by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Entry?>(null) }
     var saving by remember { mutableStateOf<Entry?>(null) }
 
@@ -191,7 +194,9 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
         null -> {}
     }
 
-    if (accountOpen) AccountSheet(files, onDismiss = { accountOpen = false }, onTrash = { accountOpen = false; files.show(Place.Trash) }, onSignOut = onSignOut)
+    if (accountOpen) AccountSheet(files, onDismiss = { accountOpen = false }, onTrash = { accountOpen = false; files.show(Place.Trash) },
+                                  onBackup = { accountOpen = false; backupOpen = true }, onSignOut = onSignOut)
+    if (backupOpen) BackupSheet(files, onDismiss = { backupOpen = false })
 
     preview?.let { e -> Preview(files, e, onDismiss = { preview = null }, onOpenWith = { scope.launch { openWith(context, files, e) } }) }
 }
@@ -570,13 +575,14 @@ private fun SheetTitle(text: String, sub: String? = null) {
 }
 
 @Composable
-private fun SheetAction(icon: ImageVector, label: String, danger: Boolean = false, onClick: () -> Unit) {
+private fun SheetAction(icon: ImageVector, label: String, danger: Boolean = false, trailing: String? = null, onClick: () -> Unit) {
     val ink = if (danger) Palette.danger else Palette.text
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(role = Role.Button, onClick = onClick).padding(horizontal = Space.xl),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, Modifier.size(20.dp), tint = ink)
         Spacer(Modifier.width(Space.lg))
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = ink)
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = ink, modifier = Modifier.weight(1f))
+        if (trailing != null) Text(trailing, style = MaterialTheme.typography.bodyMedium, color = Palette.muted)
     }
 }
 
@@ -733,7 +739,7 @@ private fun ShareSheet(files: Files, e: Entry, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun AccountSheet(files: Files, onDismiss: () -> Unit, onTrash: () -> Unit, onSignOut: () -> Unit) {
+private fun AccountSheet(files: Files, onDismiss: () -> Unit, onTrash: () -> Unit, onBackup: () -> Unit, onSignOut: () -> Unit) {
     val p = Palette
     var confirm by remember { mutableStateOf(false) }
     Sheet(onDismiss) {
@@ -754,6 +760,7 @@ private fun AccountSheet(files: Files, onDismiss: () -> Unit, onTrash: () -> Uni
             }
             Spacer(Modifier.height(Space.sm))
         }
+        SheetAction(Lucide.ImageUp, "Photo backup", trailing = if (files.backupOn) "On" else "Off", onClick = onBackup)
         SheetAction(Lucide.Trash2, "Trash", onClick = onTrash)
         ThemeRow()
         SheetAction(Lucide.LogOut, "Sign out of this phone", danger = true) { confirm = true }
@@ -763,6 +770,90 @@ private fun AccountSheet(files: Files, onDismiss: () -> Unit, onTrash: () -> Uni
         text = { Text("Your keys and the copies kept on this phone are erased. Your files stay in your drive.") },
         confirmButton = { TextButton(onClick = { confirm = false; onDismiss(); onSignOut() }) { Text("Sign out", color = p.danger) } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel", color = p.muted) } })
+}
+
+/** Photo backup: on or off, its two conditions, and what it's doing. */
+@Composable
+private fun BackupSheet(files: Files, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val device = files.live.device
+    var mobileData by remember { mutableStateOf(device.backupMobileData) }
+    var charging by remember { mutableStateOf(device.backupCharging) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val runs by androidx.work.WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(Backup.RUN)
+        .collectAsState(initial = emptyList())
+    val count = remember(runs) { Backup.count(context) }
+
+    val permissions = if (android.os.Build.VERSION.SDK_INT >= 33)
+        arrayOf(android.Manifest.permission.READ_MEDIA_IMAGES, android.Manifest.permission.READ_MEDIA_VIDEO, android.Manifest.permission.POST_NOTIFICATIONS)
+    else arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        val photos = if (android.os.Build.VERSION.SDK_INT >= 33) granted[android.Manifest.permission.READ_MEDIA_IMAGES] == true
+                     else granted[android.Manifest.permission.READ_EXTERNAL_STORAGE] == true
+        if (!photos) { busy = false; error = "Photo backup needs access to all photos and videos. You can allow it in the phone's settings."; return@rememberLauncherForActivityResult }
+        scope.launch { error = files.turnOnBackup(); busy = false }
+    }
+
+    Sheet(onDismiss) {
+        SheetTitle("Photo backup")
+        Column(Modifier.padding(horizontal = Space.xl)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Back up photos and videos", style = MaterialTheme.typography.bodyLarge)
+                    Text(backupStatus(files.backupOn, runs.firstOrNull(), count, device.backupProblem, mobileData, charging),
+                         style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+                }
+                Switch(files.backupOn || busy, enabled = !busy, onCheckedChange = { on ->
+                    error = null
+                    if (on) { busy = true; ask.launch(permissions) } else files.turnOffBackup()
+                }, colors = SwitchDefaults.colors(checkedTrackColor = Palette.accent))
+            }
+            Spacer(Modifier.height(Space.md))
+            Text("Photos and videos from the camera go into ${Backup.FOLDER} in My files, encrypted on this phone first, at full quality.",
+                 style = MaterialTheme.typography.bodyMedium, color = Palette.muted)
+            Spacer(Modifier.height(Space.sm))
+            Text("So backup can run while Drive is locked, this phone keeps the ${Backup.FOLDER} key and your signing key in its secure hardware. They open only ${Backup.FOLDER}, not the rest of your drive or your mail. Turning backup off deletes them.",
+                 style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+            error?.let { Spacer(Modifier.height(Space.sm)); Text(it, color = Palette.danger, style = MaterialTheme.typography.bodySmall) }
+            Spacer(Modifier.height(Space.lg))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Use mobile data", style = MaterialTheme.typography.bodyLarge)
+                    Text(if (mobileData) "Backs up on any connection" else "Waits for Wi-Fi", style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+                }
+                Switch(mobileData, { mobileData = it; files.backupSettings(mobileData = it) }, colors = SwitchDefaults.colors(checkedTrackColor = Palette.accent))
+            }
+            Spacer(Modifier.height(Space.md))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Only while charging", style = MaterialTheme.typography.bodyLarge)
+                    Text(if (charging) "Waits until the phone is charging" else "Backs up on battery too", style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+                }
+                Switch(charging, { charging = it; files.backupSettings(charging = it) }, colors = SwitchDefaults.colors(checkedTrackColor = Palette.accent))
+            }
+        }
+    }
+}
+
+private fun backupStatus(on: Boolean, run: androidx.work.WorkInfo?, count: Int, problem: String?, mobileData: Boolean, charging: Boolean): String {
+    if (!on) return if (count > 0) "Off · $count backed up from this phone" else "Off"
+    if (problem != null) return problem
+    val backedUp = if (count == 1) "1 photo or video backed up" else "$count photos and videos backed up"
+    return when (run?.state) {
+        androidx.work.WorkInfo.State.RUNNING -> {
+            val total = run.progress.getInt("total", 0)
+            if (total > 0) "Backing up ${minOf(run.progress.getInt("done", 0) + 1, total)} of $total" else "Checking for new photos…"
+        }
+        androidx.work.WorkInfo.State.ENQUEUED, androidx.work.WorkInfo.State.BLOCKED -> when {
+            charging && !mobileData -> "Waiting for Wi-Fi and charging"
+            charging -> "Waiting to charge"
+            !mobileData -> "Waiting for Wi-Fi"
+            else -> "Waiting for a connection"
+        }
+        else -> "Up to date · $backedUp"
+    }
 }
 
 @Composable

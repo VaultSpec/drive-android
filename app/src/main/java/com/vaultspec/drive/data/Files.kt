@@ -19,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.vaultspec.drive.core.DriveException
+import kotlinx.coroutines.CancellationException
 import me.vaultspec.drive.core.Entry
 import me.vaultspec.drive.core.Link
 import me.vaultspec.drive.core.Storage
@@ -95,6 +96,39 @@ class Files(val live: DriveSession, private val context: Context, private val sc
         offlineIds = live.offline.files.map { it.id }.toSet() + live.offline.pins.map { it.id }
         refresh()
         if (online) refreshOffline()
+        // Backup on: make sure Camera uploads still exists and its keys are current, then make sure the jobs are there
+        if (online && live.device.backupOn) scope.launch {
+            runCatching { Backup.setUp(live); Backup.schedule(context) }
+        }
+    }
+
+    // ─── Photo backup ────────────────────────────────────────────────────────
+
+    var backupOn by mutableStateOf(live.device.backupOn)
+        private set
+
+    /** Turns backup on (the photo permission is asked for first, by the screen). Null when it worked, else why not. */
+    suspend fun turnOnBackup(): String? = try {
+        Backup.setUp(live)
+        live.device.backupOn = true
+        backupOn = true
+        Backup.schedule(context)
+        if (place == Place.Files && path.isEmpty()) refresh() // Camera uploads may be new
+        null
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        if (e is DriveException.Offline) "Connect to the internet to turn on photo backup." else say(e)
+    }
+
+    fun turnOffBackup() {
+        Backup.turnOff(context)
+        backupOn = false
+    }
+
+    fun backupSettings(mobileData: Boolean = live.device.backupMobileData, charging: Boolean = live.device.backupCharging) {
+        live.device.backupMobileData = mobileData
+        live.device.backupCharging = charging
+        if (backupOn) Backup.schedule(context, settingsChanged = true)
     }
 
     // ─── Moving around ───────────────────────────────────────────────────────
@@ -355,20 +389,7 @@ class Files(val live: DriveSession, private val context: Context, private val sc
         return Described(name, size, resolver.getType(uri) ?: "application/octet-stream", modified)
     }
 
-    /** A small JPEG preview of an image, made here and sealed like the file (as the web does: 480 px, quality 72). */
-    private fun thumbnailOf(uri: Uri): ByteArray? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0) return null
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 480) sample *= 2
-        val raw = resolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) } ?: return null
-        val rotation = resolver.openInputStream(uri)!!.use { ExifInterface(it).rotationDegrees }
-        val scale = minOf(1f, 480f / maxOf(raw.width, raw.height))
-        var bmp = Bitmap.createScaledBitmap(raw, maxOf(1, (raw.width * scale).toInt()), maxOf(1, (raw.height * scale).toInt()), true)
-        if (rotation != 0) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }, true)
-        ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 72, it) }.toByteArray()
-    }.getOrNull()
+    private fun thumbnailOf(uri: Uri): ByteArray? = imageThumbnail(resolver, uri)
 
     // ─── Downloads ───────────────────────────────────────────────────────────
 

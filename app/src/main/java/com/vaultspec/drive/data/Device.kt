@@ -67,6 +67,39 @@ class Device(private val context: Context) {
         cipher.doFinal(sealed, 12, sealed.size - 12).decodeToString()
     }.getOrNull()
 
+    // ─── Photo backup: its narrow keys sealed with a Keystore key that needs no authentication ──
+
+    /**
+     * The backup grant (the Camera uploads folder's key and the signing keys), so backup can run while Drive is locked.
+     * Only kept while backup is on; turning it off or signing out deletes it and its Keystore key.
+     */
+    fun saveBackupGrant(grant: String?) {
+        if (grant == null) { prefs.edit().remove(GRANT).apply(); deleteKey(BACKUP_KEY); return }
+        val cipher = Cipher.getInstance(AES_GCM).apply { init(Cipher.ENCRYPT_MODE, keystoreKey(BACKUP_KEY, requireAuth = false)) }
+        prefs.edit().putString(GRANT, b64(cipher.iv + cipher.doFinal(grant.toByteArray()))).commit()
+    }
+
+    fun loadBackupGrant(): String? = runCatching {
+        val sealed = unb64(prefs.getString(GRANT, null) ?: return null)
+        val cipher = Cipher.getInstance(AES_GCM)
+        cipher.init(Cipher.DECRYPT_MODE, keystoreKey(BACKUP_KEY, requireAuth = false), GCMParameterSpec(128, sealed, 0, 12))
+        cipher.doFinal(sealed, 12, sealed.size - 12).decodeToString()
+    }.getOrNull()
+
+    var backupOn: Boolean
+        get() = prefs.getBoolean(BACKUP_ON, false)
+        set(value) { prefs.edit().putBoolean(BACKUP_ON, value).commit() }
+    var backupMobileData: Boolean
+        get() = prefs.getBoolean(BACKUP_MOBILE, false)
+        set(value) { prefs.edit().putBoolean(BACKUP_MOBILE, value).apply() }
+    var backupCharging: Boolean
+        get() = prefs.getBoolean(BACKUP_CHARGING, false)
+        set(value) { prefs.edit().putBoolean(BACKUP_CHARGING, value).apply() }
+    /** Why backup stopped, for the settings sheet (cleared when it next works). */
+    var backupProblem: String?
+        get() = prefs.getString(BACKUP_PROBLEM, null)
+        set(value) { prefs.edit().apply { if (value == null) remove(BACKUP_PROBLEM) else putString(BACKUP_PROBLEM, value) }.apply() }
+
     // ─── Biometric unlock: the drive and Mail keys sealed with a key that needs a fingerprint or face ──
 
     val biometricsEnabled: Boolean get() = prefs.contains(BIOMETRIC_BLOB)
@@ -122,6 +155,8 @@ class Device(private val context: Context) {
         if (keepName) lastName = name
         deleteKey(TOKEN_KEY)
         deleteKey(BIOMETRIC_KEY)
+        deleteKey(BACKUP_KEY)
+        Backup.cancel(context)
     }
 
     private fun keystoreKey(alias: String, requireAuth: Boolean): SecretKey {
@@ -154,6 +189,12 @@ class Device(private val context: Context) {
         const val ACCOUNT = "account.json"
         const val TOKEN_KEY = "vsd.refresh-token"
         const val BIOMETRIC_KEY = "vsd.biometric"
+        const val BACKUP_KEY = "vsd.backup"
+        const val GRANT = "backup-grant"
+        const val BACKUP_ON = "backup-on"
+        const val BACKUP_MOBILE = "backup-mobile-data"
+        const val BACKUP_CHARGING = "backup-charging"
+        const val BACKUP_PROBLEM = "backup-problem"
         const val REFRESH = "refresh"
         const val BIOMETRIC_BLOB = "biometric-blob"
         const val DECLINED = "biometrics-declined"
