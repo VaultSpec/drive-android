@@ -10,3 +10,6 @@ app/release/
 
 # The account library release, unpacked by app/build.gradle.kts
 .deps/
+
+# Planning notes stay on the computer, not in the repo
+*PLAN*.md

@@ -2,7 +2,7 @@
 
 Encrypted files and photos. The Android client of [VaultSpec Drive](https://drive.vaultspec.me), written in Kotlin with Jetpack Compose. Files, folder names and thumbnails are encrypted on the phone before they leave it; the server only stores ciphertext.
 
-Where it is in [the Android plan](https://github.com/VaultSpec/vaultspec-drive/blob/main/PLAN-android.md):
+What it does so far:
 
 - **Phase A1:** sign up or sign in with a VaultSpec account (the shared account library, as Pass and Mail use), fingerprint or face unlock. Browse folders as a list or a grid with thumbnails, preview images and text, open a file in another app or save a copy, upload from the picker or "Share to Drive" from any app, new folder, rename, move, Trash and restore, links with an optional password, and sharing with another VaultSpec address. A folder made on the web opens here and the other way round.
 
