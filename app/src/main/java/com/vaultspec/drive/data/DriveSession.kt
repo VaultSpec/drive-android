@@ -12,6 +12,8 @@ import me.vaultspec.drive.core.DriveClient
 import me.vaultspec.drive.core.DriveException
 import me.vaultspec.drive.core.Entry
 import me.vaultspec.drive.core.Tokens
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import java.security.SecureRandom
 
 /** Where the app's servers are (BuildConfig, so debug builds can point at a local stack). */
@@ -42,8 +44,12 @@ class DriveSession private constructor(
         keys.copyOfRange(0, 32), keys.copyOfRange(32, 64), Bridge(),
     )
 
-    lateinit var root: Entry
+    /** My files, once the drive has been reached; null while the phone is offline (only offline copies open). */
+    var root by androidx.compose.runtime.mutableStateOf<Entry?>(null)
         private set
+
+    /** Files kept on this phone for offline use. */
+    val offline = Offline(Offline.dir(device.accountDir(account.id)), client)
 
     /** The core asks for the token on its own threads; renewing goes through the account library once. */
     private inner class Bridge : Tokens {
@@ -63,6 +69,19 @@ class DriveSession private constructor(
         root = client.start()
         device.saveAccount(account)
         device.saveRefreshToken(session.refreshToken)
+    }
+
+    /** Opened offline: tries the drive again (a fresh session first if there wasn't one). True once it's reachable. */
+    suspend fun reconnect(): Boolean {
+        if (root != null) return true
+        return runCatching {
+            if (session.accessToken.isEmpty()) {
+                session = accounts.refresh(session)
+                device.saveRefreshToken(session.refreshToken)
+                account = stored(accounts.account(session))
+            }
+            open()
+        }.onFailure { if (it is AccountServerException && it.status == 401) throw SignedOutException() }.isSuccess
     }
 
     /** Signs this phone out: the session ends at Cloud, and the keys and everything stored here are erased. */
@@ -91,16 +110,24 @@ class DriveSession private constructor(
             return DriveSession(signedIn.session, stored(signedIn.account), drive + mail, accounts, device, servers).apply { open() }
         }
 
-        /** Opening the app again with the keys from biometrics: a fresh session from the stored refresh token. */
+        /**
+         * Opening the app again with the keys from biometrics: a fresh session from the stored refresh token. With no
+         * connection it still opens, offline, so the copies kept on the phone can be read; [reconnect] picks up later.
+         */
         suspend fun resume(keys: ByteArray, accounts: AccountClient, device: Device, servers: Servers): DriveSession {
             val refresh = device.loadRefreshToken() ?: throw SignedOutException()
             val session = try {
                 accounts.refresh(AccountSession("", refresh))
             } catch (e: AccountServerException) {
                 if (e.status == 401) throw SignedOutException() else throw e
+            } catch (e: java.io.IOException) {
+                val known = device.loadAccount() ?: throw e
+                return DriveSession(AccountSession("", refresh), known, keys, accounts, device, servers)
             }
             device.saveRefreshToken(session.refreshToken)
-            return DriveSession(session, stored(accounts.account(session)), keys, accounts, device, servers).apply { open() }
+            val live = DriveSession(session, stored(accounts.account(session)), keys, accounts, device, servers)
+            try { live.open() } catch (e: DriveException.Offline) { /* opens offline; reconnect() tries again */ }
+            return live
         }
     }
 }

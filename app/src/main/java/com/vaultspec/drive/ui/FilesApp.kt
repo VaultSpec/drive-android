@@ -101,7 +101,7 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
     val scope = rememberCoroutineScope()
     val files = remember(live) { Files(live, context.applicationContext, scope) }
     DisposableEffect(files) { onDispose { files.close() } }
-    BackHandler(enabled = files.place == Place.Trash || files.path.size > 1) { files.up() }
+    BackHandler(enabled = files.place == Place.Trash || files.path.isNotEmpty()) { files.up() }
 
     var grid by rememberSaveable { mutableStateOf(false) }
     var menuFor by remember { mutableStateOf<Entry?>(null) }
@@ -120,35 +120,39 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
     Box(Modifier.fillMaxSize().background(Palette.background)) {
         Column(Modifier.fillMaxSize()) {
             TopBar(files, grid, onGrid = { grid = !grid }, onAccount = { accountOpen = true })
-            if (incoming.isNotEmpty() && files.place == Place.Files) {
-                IncomingBanner(incoming.size, files.folder.name.ifEmpty { "My files" },
+            if (!files.online) OfflineBanner { files.reconnect() }
+            val target = files.target
+            if (incoming.isNotEmpty() && target != null) {
+                IncomingBanner(incoming.size, if (target.id == files.live.root?.id) "My files" else target.name,
                     onUpload = { files.upload(incoming); onIncomingHandled() }, onDismiss = onIncomingHandled)
             }
             PullToRefreshBox(isRefreshing = files.loading && files.items.isNotEmpty(), onRefresh = { files.refresh() }, modifier = Modifier.weight(1f)) {
                 when {
                     files.items.isEmpty() && files.loading -> Loading()
                     files.items.isEmpty() && files.problem != null -> Problem(files.problem!!) { files.refresh() }
-                    files.items.isEmpty() -> Empty(files.place, files.path.size > 1)
+                    files.items.isEmpty() -> Empty(files.place, files.path.isNotEmpty())
                     grid -> Grid(files, onOpen = { open(files, it) { preview = it } }, onMenu = { menuFor = it })
                     else -> ListOf(files, onOpen = { open(files, it) { preview = it } }, onMenu = { menuFor = it })
                 }
             }
-            Transfers(files)
+            Transfers(files, bottomBar = files.place != Place.Trash)
+            if (files.place != Place.Trash) Places(files)
         }
 
-        if (files.place == Place.Files) {
-            Box(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = Space.lg, bottom = Space.lg + transferInset(files))) {
+        val bottom = transferInset(files) + if (files.place != Place.Trash) 80.dp else 0.dp
+        if (files.target != null) {
+            Box(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = Space.lg, bottom = Space.lg + bottom)) {
                 PrimaryButton("New", Lucide.Plus, { addOpen = true }, tall = true)
             }
         }
 
         files.note?.let { n ->
-            Note(n, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 88.dp + transferInset(files))) { files.note = null }
+            Note(n, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 88.dp + bottom)) { files.note = null }
         }
     }
 
     if (addOpen) Sheet(onDismiss = { addOpen = false }) {
-        SheetTitle("Add to ${files.folder.name.ifEmpty { "My files" }}")
+        SheetTitle("Add to ${files.target?.let { if (it.id == files.live.root?.id) "My files" else it.name } ?: ""}")
         SheetAction(Lucide.Upload, "Upload files") { addOpen = false; pick.launch(arrayOf("*/*")) }
         SheetAction(Lucide.FolderPlus, "New folder") { addOpen = false; dialog = Dialog.NewFolder }
     }
@@ -166,6 +170,9 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
                 ItemAction.Move -> dialog = Dialog.Move(e)
                 ItemAction.Trash -> files.trash(e)
                 ItemAction.Restore -> files.restore(e)
+                ItemAction.KeepOffline -> files.makeOffline(e)
+                ItemAction.RemoveOffline -> files.removeOffline(e)
+                ItemAction.Leave -> dialog = Dialog.Leave(e)
             }
         })
     }
@@ -176,6 +183,11 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
         is Dialog.Move -> MoveSheet(files, d.entry, onDismiss = { dialog = null }) { files.move(d.entry, it); dialog = null }
         is Dialog.Link -> LinkSheet(files, d.entry, onDismiss = { dialog = null })
         is Dialog.ShareWith -> ShareSheet(files, d.entry, onDismiss = { dialog = null })
+        is Dialog.Leave -> AlertDialog(onDismissRequest = { dialog = null }, containerColor = Palette.raised,
+            title = { Text("Leave ${d.entry.name}?") },
+            text = { Text("It goes from Shared with me, and its copies on this phone are removed. ${files.sharedBy(d.entry) ?: "The owner"} keeps it, and can share it again.") },
+            confirmButton = { TextButton(onClick = { files.leave(d.entry); dialog = null }) { Text("Leave", color = Palette.danger) } },
+            dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel", color = Palette.muted) } })
         null -> {}
     }
 
@@ -190,9 +202,10 @@ private sealed interface Dialog {
     class Move(val entry: Entry) : Dialog
     class Link(val entry: Entry) : Dialog
     class ShareWith(val entry: Entry) : Dialog
+    class Leave(val entry: Entry) : Dialog
 }
 
-private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore }
+private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore, KeepOffline, RemoveOffline, Leave }
 
 /** Folders open in place; images and text preview here; anything else goes to another app. */
 private fun open(files: Files, e: Entry, preview: (Entry) -> Unit) {
@@ -216,7 +229,7 @@ private fun TopBar(files: Files, grid: Boolean, onGrid: () -> Unit, onAccount: (
     val p = Palette
     Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = Space.lg).padding(top = Space.sm)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val nested = files.place == Place.Trash || files.path.size > 1
+            val nested = files.place == Place.Trash || files.path.isNotEmpty()
             if (nested) IconAction(Lucide.ArrowLeft, "Back") { files.up() }
             else Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { DriveLogo(30.dp) }
             Spacer(Modifier.width(Space.sm))
@@ -230,12 +243,14 @@ private fun TopBar(files: Files, grid: Boolean, onGrid: () -> Unit, onAccount: (
                 Text(initials(name, name), color = Color.White, style = MaterialTheme.typography.labelLarge)
             }
         }
-        if (files.place == Place.Files && files.path.size > 2) {
+        if (files.place != Place.Trash && files.path.size >= 2) {
             Row(Modifier.padding(top = Space.xs).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                Text(top(files.place), style = MaterialTheme.typography.labelMedium, color = p.muted, maxLines = 1,
+                     modifier = Modifier.clip(Pill).clickable { files.jump(-1) }.padding(horizontal = 6.dp, vertical = 6.dp))
                 files.path.forEachIndexed { i, f ->
-                    if (i > 0) Icon(Lucide.ChevronRight, null, Modifier.size(14.dp), tint = p.faint)
+                    Icon(Lucide.ChevronRight, null, Modifier.size(14.dp), tint = p.faint)
                     val last = i == files.path.lastIndex
-                    Text(if (i == 0) "My files" else f.name, style = MaterialTheme.typography.labelMedium,
+                    Text(f.name, style = MaterialTheme.typography.labelMedium,
                          color = if (last) p.text else p.muted, maxLines = 1,
                          modifier = Modifier.clip(Pill).clickable(enabled = !last) { files.jump(i) }.padding(horizontal = 6.dp, vertical = 6.dp))
                 }
@@ -247,8 +262,15 @@ private fun TopBar(files: Files, grid: Boolean, onGrid: () -> Unit, onAccount: (
 
 private fun title(files: Files) = when {
     files.place == Place.Trash -> "Trash"
-    files.path.size <= 1 -> "My files"
-    else -> files.folder.name
+    files.path.isEmpty() -> top(files.place)
+    else -> files.path.last().name
+}
+
+private fun top(place: Place) = when (place) {
+    Place.Files -> "My files"
+    Place.Shared -> "Shared with me"
+    Place.Offline -> "Offline"
+    Place.Trash -> "Trash"
 }
 
 @Composable
@@ -284,7 +306,8 @@ private fun Row(files: Files, e: Entry, onOpen: (Entry) -> Unit, onMenu: (Entry)
             Text(e.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (files.links.containsKey(e.id)) { Icon(Lucide.Link2, "Has a link", Modifier.size(13.dp), tint = p.accentText); Spacer(Modifier.width(4.dp)) }
-                Text(detail(e), style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1)
+                if (files.place != Place.Offline && files.isOffline(e)) { Icon(Lucide.CircleCheck, "Available offline", Modifier.size(13.dp), tint = p.accentText); Spacer(Modifier.width(4.dp)) }
+                Text(rowDetail(files, e), style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         IconAction(Lucide.EllipsisVertical, "More for ${e.name}") { onMenu(e) }
@@ -308,7 +331,7 @@ private fun Grid(files: Files, onOpen: (Entry) -> Unit, onMenu: (Entry) -> Unit)
                 Row(Modifier.padding(start = Space.md), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(vertical = Space.sm)) {
                         Text(e.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(detail(e), style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1)
+                        Text(rowDetail(files, e), style = MaterialTheme.typography.bodySmall, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     IconAction(Lucide.EllipsisVertical, "More for ${e.name}") { onMenu(e) }
                 }
@@ -322,6 +345,17 @@ private fun thumbnail(files: Files, e: Entry): Bitmap? {
     if (e.folder || !e.hasThumbnail) return null
     val bmp by produceState(files.cachedThumbnail(e), e.revisionId) { if (value == null) value = files.thumbnail(e) }
     return bmp
+}
+
+/** The line under a name: who shared it, where a kept file sits, or size and date. */
+private fun rowDetail(files: Files, e: Entry): String {
+    if (files.place == Place.Shared && files.path.isEmpty()) files.sharedBy(e)?.let { return "From $it" }
+    if (files.place == Place.Offline) {
+        files.keptPath(e)?.let { return "${bytes(e.size)} · in $it" }
+        if (e.folder) return "Folder · ${bytes(e.size)} on this phone"
+        return bytes(e.size)
+    }
+    return detail(e)
 }
 
 private fun detail(e: Entry): String {
@@ -392,6 +426,8 @@ private fun Problem(text: String, onRetry: () -> Unit) {
 private fun Empty(place: Place, nested: Boolean) {
     when {
         place == Place.Trash -> CenterNote(Lucide.Trash2, "Trash is empty", "Things you remove wait here for 30 days, then they're deleted for good.")
+        place == Place.Shared && !nested -> CenterNote(Lucide.Users, "Nothing shared with you yet", "When someone shares a file or folder with your VaultSpec address, it shows up here.")
+        place == Place.Offline && !nested -> CenterNote(Lucide.CloudOff, "Nothing kept on this phone", "Open a file's or folder's menu and choose Available offline. It stays encrypted here and opens without a connection.")
         nested -> CenterNote(Lucide.FolderClosed, "This folder is empty", "Tap New to upload files or make a folder here.")
         else -> CenterNote(Lucide.Lock, "Nothing here yet", "Files you upload are encrypted on this phone first. Only your devices can open them.")
     }
@@ -429,15 +465,53 @@ private fun IncomingBanner(count: Int, folder: String, onUpload: () -> Unit, onD
     }
 }
 
+// ─── Places ──────────────────────────────────────────────────────────────────
+
+/** My files, Shared with me and Offline, as on the web's sidebar. */
+@Composable
+private fun Places(files: Files) {
+    val p = Palette
+    Row(Modifier.fillMaxWidth().background(p.side).navigationBarsPadding().height(72.dp).padding(horizontal = Space.sm),
+        verticalAlignment = Alignment.CenterVertically) {
+        listOf(Triple(Place.Files, Lucide.FolderClosed, "My files"), Triple(Place.Shared, Lucide.Users, "Shared"),
+               Triple(Place.Offline, Lucide.CloudOff, "Offline")).forEach { (place, icon, label) ->
+            val on = files.place == place
+            Column(Modifier.weight(1f).clip(RoundedCornerShape(Radius.small))
+                    .clickable(role = Role.Tab) { if (on) files.jump(-1) else files.show(place) }.padding(vertical = Space.sm)
+                    .semantics { contentDescription = label + if (on) ", selected" else "" },
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.clip(Pill).background(if (on) p.accent.copy(alpha = 0.16f) else Color.Transparent).padding(horizontal = 18.dp, vertical = 4.dp)) {
+                    Icon(icon, null, Modifier.size(22.dp), tint = if (on) p.accentText else p.muted)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(label, style = MaterialTheme.typography.labelMedium, color = if (on) p.text else p.muted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineBanner(onRetry: () -> Unit) {
+    val p = Palette
+    Row(Modifier.padding(horizontal = Space.lg, vertical = Space.xs).fillMaxWidth().clip(RoundedCornerShape(Radius.small))
+            .background(p.surface).padding(start = Space.lg, end = Space.xs, top = Space.xs, bottom = Space.xs),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(Lucide.CloudOff, null, Modifier.size(16.dp), tint = p.muted)
+        Spacer(Modifier.width(Space.sm))
+        Text("Offline. Files kept on this phone still open.", style = MaterialTheme.typography.bodySmall, color = p.muted, modifier = Modifier.weight(1f))
+        TextButton(onClick = onRetry) { Text("Try again", color = p.accentText) }
+    }
+}
+
 // ─── Transfers and notes ─────────────────────────────────────────────────────
 
 private fun transferInset(files: Files) = (files.transfers.size.coerceAtMost(3) * 56).dp
 
 @Composable
-private fun Transfers(files: Files) {
+private fun Transfers(files: Files, bottomBar: Boolean) {
     if (files.transfers.isEmpty()) return
     val p = Palette
-    Column(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding().padding(vertical = Space.xs)) {
+    Column(Modifier.fillMaxWidth().background(p.surface).then(if (bottomBar) Modifier else Modifier.navigationBarsPadding()).padding(vertical = Space.xs)) {
         files.transfers.take(3).forEach { t -> TransferRow(t) { files.dismiss(t) } }
         if (files.transfers.size > 3) Text("and ${files.transfers.size - 3} more", style = MaterialTheme.typography.bodySmall, color = p.muted,
                                            modifier = Modifier.padding(horizontal = Space.lg))
@@ -509,7 +583,7 @@ private fun SheetAction(icon: ImageVector, label: String, danger: Boolean = fals
 @Composable
 private fun ItemMenu(files: Files, e: Entry, onDismiss: () -> Unit, onAction: (ItemAction) -> Unit) {
     Sheet(onDismiss) {
-        SheetTitle(e.name, detail(e))
+        SheetTitle(e.name, rowDetail(files, e))
         if (files.place == Place.Trash) {
             SheetAction(Lucide.RotateCcw, "Restore") { onAction(ItemAction.Restore) }
             return@Sheet
@@ -518,8 +592,20 @@ private fun ItemMenu(files: Files, e: Entry, onDismiss: () -> Unit, onAction: (I
         else {
             SheetAction(Lucide.Eye, "Preview") { onAction(ItemAction.Open) }
             SheetAction(Lucide.Share2, "Open in another app") { onAction(ItemAction.OpenWith) }
-            SheetAction(Lucide.Download, "Save to this phone") { onAction(ItemAction.Save) }
+            SheetAction(Lucide.Download, "Save a copy") { onAction(ItemAction.Save) }
         }
+        val insidePin = files.place == Place.Offline && files.path.isNotEmpty()
+        when {
+            files.isPinned(e) -> SheetAction(Lucide.CloudOff, "Remove from this phone") { onAction(ItemAction.RemoveOffline) }
+            !insidePin && files.online && !(files.place != Place.Offline && files.isOffline(e)) ->
+                SheetAction(Lucide.CircleCheck, "Available offline") { onAction(ItemAction.KeepOffline) }
+        }
+        if (files.place == Place.Shared) {
+            if (files.role == "edit") SheetAction(Lucide.Pencil, "Rename") { onAction(ItemAction.Rename) }
+            if (files.path.isEmpty()) SheetAction(Lucide.LogOut, "Leave", danger = true) { onAction(ItemAction.Leave) }
+            return@Sheet
+        }
+        if (files.place != Place.Files) return@Sheet
         SheetAction(Lucide.Link2, if (files.links.containsKey(e.id)) "Link" else "Get a link") { onAction(ItemAction.Link) }
         SheetAction(Lucide.Users, "Share with a VaultSpec address") { onAction(ItemAction.ShareWith) }
         SheetAction(Lucide.Pencil, "Rename") { onAction(ItemAction.Rename) }
@@ -542,7 +628,7 @@ private fun NameDialog(title: String, initial: String, action: String, onDismiss
 /** Picks a folder, starting at My files; the item itself and folders inside it can't be chosen. */
 @Composable
 private fun MoveSheet(files: Files, e: Entry, onDismiss: () -> Unit, onMove: (Entry) -> Unit) {
-    val trail = remember { androidx.compose.runtime.mutableStateListOf(files.live.root) }
+    val trail = remember { androidx.compose.runtime.mutableStateListOf(files.live.root!!) }
     val here = trail.last()
     val folders by produceState<List<Entry>?>(null, here.id) { value = runCatching { files.foldersIn(here.id) }.getOrDefault(emptyList()) }
     Sheet(onDismiss) {

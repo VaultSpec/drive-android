@@ -6,14 +6,17 @@ Where it is in [the Android plan](https://github.com/VaultSpec/vaultspec-drive/b
 
 - **Phase A1:** sign up or sign in with a VaultSpec account (the shared account library, as Pass and Mail use), fingerprint or face unlock. Browse folders as a list or a grid with thumbnails, preview images and text, open a file in another app or save a copy, upload from the picker or "Share to Drive" from any app, new folder, rename, move, Trash and restore, links with an optional password, and sharing with another VaultSpec address. A folder made on the web opens here and the other way round.
 
-Offline files and Shared with me come next, then photo backup.
+- **Phase A2:** offline files and Shared with me. Any file or folder can be kept on the phone, still encrypted, and opens without a connection after fingerprint or face unlock. Things shared with your VaultSpec address open like your own folders, can be kept offline, and can be left.
+
+Photo backup comes next.
 
 ## What's here
 
 | Path | What it is |
 |---|---|
 | `data/DriveSession.kt` | A signed-in drive: opens the account's "drive" and "mail" keys (made the first time), then hands them to the Drive core |
-| `data/Files.kt` | The open drive's state: the folder showing, transfers, thumbnails, and every action on files |
+| `data/Files.kt` | The open drive's state: My files, Shared with me, Offline and Trash, transfers, thumbnails, and every action on files |
+| `data/Offline.kt` | Offline copies: each file kept as the server stores it (encrypted), with the names and keys sealed by the drive key |
 | `data/Device.kt` | What the phone keeps: the refresh token under an Android Keystore key, and the keys only under a Keystore key that needs a fingerprint or face |
 | `ui/` | Theme (the VaultSpec app tokens with Drive's teal), Lucide icons, the Drive logo, sign-in and unlock (`Auth.kt`, `Account.kt`), the files screen (`FilesApp.kt`) |
 

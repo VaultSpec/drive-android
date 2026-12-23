@@ -28,7 +28,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Which list is showing. */
-enum class Place { Files, Trash }
+enum class Place { Files, Shared, Offline, Trash }
 
 /** One upload or download, shown in the transfer bar until it finishes. */
 class TransferState(val id: Long, val name: String, val upload: Boolean, total: Long) {
@@ -46,11 +46,27 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     private val client get() = live.client
     private val resolver: ContentResolver get() = context.contentResolver
 
-    var place by mutableStateOf(Place.Files)
+    var place by mutableStateOf(if (live.root == null) Place.Offline else Place.Files)
         private set
-    /** The folders from My files down to the one showing. */
-    val path = mutableStateListOf(live.root)
-    val folder: Entry get() = path.last()
+    /** The folders opened below the place's top (My files, Shared with me, Offline), down to the one showing. */
+    val path = mutableStateListOf<Entry>()
+    /** The folder showing, or null at the top of Shared with me and Offline. */
+    val folder: Entry? get() = path.lastOrNull() ?: if (place == Place.Files) live.root else null
+    /** Where uploads and new folders go now, if anywhere. */
+    val target: Entry? get() = when (place) {
+        Place.Files -> folder
+        Place.Shared -> folder?.takeIf { role == "edit" }
+        else -> null
+    }
+    /** Shared with me: each share by its top item's id. */
+    var shared by mutableStateOf<Map<String, me.vaultspec.drive.core.SharedEntry>>(emptyMap())
+        private set
+    /** In Shared with me, what the share being looked at allows. */
+    val role: String? get() = path.firstOrNull()?.let { shared[it.id]?.role }
+    /** Offline copies' ids, to mark rows "Available offline". */
+    var offlineIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+    val online: Boolean get() = live.root != null
     var items by mutableStateOf<List<Entry>>(emptyList())
         private set
     var loading by mutableStateOf(true)
@@ -76,14 +92,16 @@ class Files(val live: DriveSession, private val context: Context, private val sc
 
     init {
         openDir().deleteRecursively()
+        offlineIds = live.offline.files.map { it.id }.toSet() + live.offline.pins.map { it.id }
         refresh()
+        if (online) refreshOffline()
     }
 
     // ─── Moving around ───────────────────────────────────────────────────────
 
     fun show(p: Place) {
         place = p
-        if (p == Place.Files && path.size > 1) path.removeRange(1, path.size)
+        path.clear()
         refresh()
     }
 
@@ -96,12 +114,13 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     /** Back one folder; false at the top (the system then leaves the app). */
     fun up(): Boolean {
         if (place == Place.Trash) { show(Place.Files); return true }
-        if (path.size <= 1) return false
+        if (path.isEmpty()) return false
         path.removeAt(path.lastIndex)
         refresh()
         return true
     }
 
+    /** Breadcrumbs: -1 is the place's top. */
     fun jump(index: Int) {
         if (index < path.lastIndex) { path.removeRange(index + 1, path.size); refresh() }
     }
@@ -109,18 +128,113 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     fun refresh() {
         loadJob?.cancel()
         loading = true
-        val showing = place to folder.id
+        val showing = place to folder?.id
         loadJob = scope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) { if (place == Place.Trash) client.trashList() else client.children(folder.id) }
+            if (!online && place != Place.Offline) {
+                if (withContext(Dispatchers.IO) { runCatching { live.reconnect() }.getOrDefault(false) }) {
+                    // Reached: My files is known now, so load again from the top, and catch the offline copies up
+                    loadJob = null; refresh(); refreshOffline()
+                } else {
+                    items = emptyList(); problem = "You're offline. Files kept on this phone are in Offline."; loading = false
+                }
+                return@launch
             }
-            if (showing != (place to folder.id)) return@launch
-            result.onSuccess { items = sorted(it); problem = null }.onFailure { problem = say(it) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    when {
+                        place == Place.Trash -> client.trashList()
+                        place == Place.Offline -> offlineList()
+                        place == Place.Shared && folder == null -> client.sharedWithMe().also { l -> shared = l.associateBy { it.entry.id } }.map { it.entry }
+                        else -> client.children(folder!!.id)
+                    }
+                }
+            }
+            if (showing != (place to folder?.id)) return@launch
+            result.onSuccess { items = if (place == Place.Shared && folder == null) it else sorted(it); problem = null }.onFailure { problem = say(it) }
             loading = false
+            if (!online) return@launch
             withContext(Dispatchers.IO) {
                 runCatching { client.storage() }.getOrNull()?.let { storage = it }
                 runCatching { client.links() }.getOrNull()?.let { l -> links = l.associateBy { it.nodeId } }
             }
+        }
+    }
+
+    // ─── Offline ─────────────────────────────────────────────────────────────
+
+    /** At the top: what's pinned. Inside a pinned folder: every file kept under it. */
+    private fun offlineList(): List<Entry> {
+        val o = live.offline
+        val inside = folder
+        if (inside == null) return o.pins.map { p ->
+            o.files.find { it.pin == p.id && it.id == p.id }?.let(::keptEntry) ?: Entry(p.id, null, p.folder, p.name, null,
+                o.files.filter { it.pin == p.id }.sumOf { it.size }, null, null, null, false, false, "")
+        }
+        return o.files.filter { it.pin == inside.id }.map(::keptEntry)
+    }
+
+    private fun keptEntry(k: Kept) = Entry(k.id, null, false, k.name, k.mediaType, k.size, k.modifiedMs, null, k.revisionId, false, false, "")
+
+    /** Where a kept file sits inside its pinned folder ("day 1 / photos"), for the row. */
+    fun keptPath(e: Entry): String? = live.offline.files.find { it.id == e.id && it.pin == folder?.id }?.path?.takeIf { it.isNotEmpty() }?.joinToString(" / ")
+
+    fun isOffline(e: Entry) = e.id in offlineIds
+    fun isPinned(e: Entry) = live.offline.pinned(e.id)
+
+    /** Keeps it on the phone (a folder with everything in it), downloading now. */
+    fun makeOffline(e: Entry) {
+        live.offline.pin(e)
+        offlineIds = offlineIds + e.id
+        refreshOffline(announce = "${e.name} is available offline")
+    }
+
+    fun removeOffline(e: Entry) {
+        live.offline.unpin(e.id)
+        offlineIds = live.offline.files.map { it.id }.toSet() + live.offline.pins.map { it.id }
+        note = Note("${e.name} removed from this phone")
+        if (place == Place.Offline) refresh()
+    }
+
+    private var offlineJob: Job? = null
+
+    /** Brings the offline copies up to date (new versions, files added to pinned folders). */
+    fun refreshOffline(announce: String? = null) {
+        if (offlineJob?.isActive == true && announce == null) return
+        offlineJob = scope.launch {
+            val made = mutableListOf<TransferState>()
+            val r = runCatching {
+                withContext(Dispatchers.IO) {
+                    live.offline.refresh { name ->
+                        val t = TransferState(nextTransfer++, name, upload = false, total = 0)
+                        synchronized(made) { made.add(t) }
+                        scope.launch { transfers.add(t) }
+                        progress(t)
+                    }
+                }
+            }
+            // The adds above were queued before this point, so they've run: take the finished rows away again
+            transfers.removeAll(synchronized(made) { made.toList() })
+            offlineIds = live.offline.files.map { it.id }.toSet() + live.offline.pins.map { it.id }
+            if (announce != null) note = Note(r.exceptionOrNull()?.let(::say) ?: announce)
+            if (place == Place.Offline) refresh()
+        }
+    }
+
+    // ─── Shared with me ──────────────────────────────────────────────────────
+
+    fun sharedBy(e: Entry): String? = shared[e.id]?.from
+
+    fun leave(e: Entry) {
+        val s = shared[e.id] ?: return
+        act("Left ${e.name}") { client.leaveShare(s.shareId); live.offline.unpin(e.id) }
+    }
+
+    /** The offline banner's "Try again": reach the drive, then catch everything up. */
+    fun reconnect() {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { runCatching { live.reconnect() }.getOrDefault(false) }
+            note = Note(if (ok) "Back online" else "Still offline")
+            if (ok) { refresh(); refreshOffline() }
         }
     }
 
@@ -145,8 +259,9 @@ class Files(val live: DriveSession, private val context: Context, private val sc
 
     // ─── Changing things ─────────────────────────────────────────────────────
 
-    fun newFolder(name: String) = act("Folder made") {
-        client.createFolder(folder.id, name.trim())
+    fun newFolder(name: String) {
+        val into = target ?: return
+        act("Folder made") { client.createFolder(into.id, name.trim()) }
     }
 
     fun rename(e: Entry, name: String) = act("Renamed") { client.rename(e.id, name.trim()) }
@@ -194,7 +309,8 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     // ─── Uploads ─────────────────────────────────────────────────────────────
 
     /** Files picked or shared from another app go into the folder showing now. */
-    fun upload(uris: List<Uri>, into: Entry = folder) {
+    fun upload(uris: List<Uri>, into: Entry? = target) {
+        if (into == null) { note = Note("Open a folder you can add to first."); return }
         for (uri in uris) {
             val info = describe(uri)
             val t = TransferState(nextTransfer++, info.name, upload = true, total = info.size)
@@ -218,7 +334,7 @@ class Files(val live: DriveSession, private val context: Context, private val sc
                     }
                 }
                 finish(t, r.exceptionOrNull())
-                if (r.isSuccess && into.id == folder.id) refresh()
+                if (r.isSuccess && into.id == folder?.id) refresh()
             }
         }
     }
@@ -264,6 +380,11 @@ class Files(val live: DriveSession, private val context: Context, private val sc
         val dir = File(openDir(), e.revisionId ?: e.id).apply { mkdirs() }
         val out = File(dir, e.name.replace('/', '_'))
         if (out.exists() && out.length() == e.size) return out
+        // A copy on the phone of this very version opens without the network
+        live.offline.files.find { it.id == e.id && it.revisionId == e.revisionId }?.let { k ->
+            withContext(Dispatchers.IO) { live.offline.open(k, out) }
+            return out
+        }
         val t = TransferState(nextTransfer++, e.name, upload = false, total = e.size)
         transfers.add(t)
         val r = runCatching { withContext(Dispatchers.IO) { client.download(e.id, out.path, progress(t)) } }
