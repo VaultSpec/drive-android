@@ -567,11 +567,13 @@ private fun PlaceTab(files: Files, place: Place, icon: ImageVector, label: Strin
             .clickable(role = Role.Tab) { go(files, place) }.padding(vertical = Space.sm)
             .semantics { contentDescription = label + if (on) ", selected" else "" },
         horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.clip(Pill).background(if (on) p.accent.copy(alpha = 0.16f) else Color.Transparent).padding(horizontal = 18.dp, vertical = 4.dp)) {
-            Icon(icon, null, Modifier.size(22.dp), tint = if (on) p.accentText else p.muted)
+        // The selected place is its icon and label in the accent colour, with no pill behind it
+        Box(Modifier.padding(vertical = 4.dp)) {
+            Icon(icon, null, Modifier.size(24.dp), tint = if (on) p.accentText else p.muted)
         }
         Spacer(Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium, color = if (on) p.text else p.muted)
+        Text(label, style = MaterialTheme.typography.labelMedium, color = if (on) p.accentText else p.muted,
+             fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 
@@ -619,13 +621,15 @@ private fun PlacesSidebar(files: Files, canAdd: Boolean, onNew: () -> Unit) {
                    Triple(Place.Trash, Lucide.Trash2, "Trash")
         rows.forEach { (place, icon, label) ->
             val on = files.place == place
-            Row(Modifier.fillMaxWidth().height(48.dp).clip(Pill).background(if (on) p.accent.copy(alpha = 0.16f) else Color.Transparent)
+            // As in the bottom bar: the selected place in the accent colour, no fill behind it
+            Row(Modifier.fillMaxWidth().height(48.dp).clip(Pill)
                     .clickable(role = Role.Tab) { go(files, place) }.padding(horizontal = Space.lg)
                     .semantics { contentDescription = label + if (on) ", selected" else "" },
                 verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, Modifier.size(20.dp), tint = if (on) p.accentText else p.muted)
                 Spacer(Modifier.width(Space.md))
-                Text(label, style = MaterialTheme.typography.bodyLarge, color = if (on) p.text else p.body)
+                Text(label, style = MaterialTheme.typography.bodyLarge, color = if (on) p.accentText else p.body,
+                     fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
             }
             Spacer(Modifier.height(2.dp))
         }
@@ -920,6 +924,10 @@ private fun AccountSheet(files: Files, onDismiss: () -> Unit, onTrash: () -> Uni
         SheetAction(Lucide.ImageUp, "Photo backup", trailing = if (files.backupOn) "On" else "Off", onClick = onBackup)
         SheetAction(Lucide.Trash2, "Trash", onClick = onTrash)
         ThemeRow()
+        val context = LocalContext.current
+        SheetAction(Lucide.Info, "Privacy policy") { openPage(context, "https://vaultspec.me/privacy/") }
+        // Deleting the account (Drive, Mail, Pass and Authenticator together) happens on VaultSpec's own page, signed in
+        SheetAction(Lucide.User, "Delete your VaultSpec account") { openPage(context, "https://api.vaultspec.in/v1/account/delete") }
         SheetAction(Lucide.LogOut, "Sign out of this ${DeviceKind.noun}", danger = true) { confirm = true }
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, containerColor = p.raised,
@@ -1037,6 +1045,20 @@ private fun ThemeRow() {
 private fun Preview(files: Files, e: Entry, tabletop: Hinge?, onDismiss: () -> Unit, onOpenWith: () -> Unit) {
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        // The dialog's window otherwise starts below the status bar, which pushes the photo off centre: make it cover
+        // the whole screen, behind the bars, as the activity does
+        val window = (androidx.compose.ui.platform.LocalView.current.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+        androidx.compose.runtime.SideEffect {
+            window?.let { w ->
+                w.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(w, false)
+                w.attributes = w.attributes.apply {
+                    layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    // From Android 11 a dialog window keeps clear of the status bar on its own; the content pads instead
+                    if (android.os.Build.VERSION.SDK_INT >= 30) { fitInsetsTypes = 0; fitInsetsSides = 0 }
+                }
+            }
+        }
         PreviewBody(files, e, inPane = false, tabletop = tabletop, onDismiss = onDismiss, onOpenWith = onOpenWith)
     }
 }
@@ -1124,6 +1146,10 @@ private fun decodeScaled(f: File): Bitmap? {
     val rotation = runCatching { androidx.exifinterface.media.ExifInterface(f.path).rotationDegrees }.getOrDefault(0)
     if (rotation == 0) return bmp
     return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }, true)
+}
+
+private fun openPage(context: Context, url: String) {
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
 }
 
 private fun copy(context: Context, text: String) {
