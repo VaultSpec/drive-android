@@ -24,8 +24,8 @@ val localProperties: Properties = Properties().apply {
 // VaultSpec accounts (version 2): the Rust core and its Kotlin client, from github.com/VaultSpec/vaultspec-account,
 // the same release Pass uses. Pinned by version and SHA-256 and unpacked into .deps/. A local build can stand in
 // for it with account.lib.dir in local.properties (vaultspec-account/ffi/dist/android/vaultspec-account).
-val accountLibVersion = "0.1.2"
-val accountLibSha256 = "8c3e38bf9323146ad039434091e0a006c0ae415e8c15dea54c48a4fc39556889"
+val accountLibVersion = "0.1.5"
+val accountLibSha256 = "d5adbcca2ee9e064f3df20668778e65dd66b38f6f0cb99871406eb1b62e5d4ef"
 val accountLib: File = localProperties.getProperty("account.lib.dir")?.let(::File)
     ?: rootProject.file(".deps/vaultspec-account-$accountLibVersion/vaultspec-account").also { dir ->
         if (dir.resolve("src/main/kotlin").isDirectory) return@also
