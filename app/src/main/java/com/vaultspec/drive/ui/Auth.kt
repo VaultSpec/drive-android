@@ -102,6 +102,7 @@ fun DriveRoot(model: AccountModel = androidx.lifecycle.viewmodel.compose.viewMod
             Screen.Welcome -> Welcome(model)
             Screen.SignIn -> SignIn(model)
             is Screen.TwoFactor -> TwoFactor(model, screen)
+            is Screen.Approve -> Approve(model, screen)
             Screen.SignUp -> SignUp(model)
             is Screen.RecoveryKey -> RecoveryKey(model, screen.made)
             is Screen.OfferBiometrics -> OfferBiometrics(model, screen)
@@ -148,6 +149,48 @@ private fun SignIn(model: AccountModel) {
                       Modifier.fillMaxWidth(), tall = true)
         Spacer(Modifier.height(Space.lg))
         SwitchLine("New to VaultSpec?", "Create your address") { model.go(Screen.SignUp) }
+    }
+}
+
+/** Waiting for the phone: VaultSpec Authenticator shows three numbers, and the person taps this one. */
+@Composable
+private fun Approve(model: AccountModel, screen: Screen.Approve) {
+    val expires = remember(screen.approval) { System.currentTimeMillis() + screen.approval.expiresIn * 1000L }
+    var left by remember(screen.approval) { mutableStateOf(screen.approval.expiresIn) }
+    var problem by remember(screen.approval) { mutableStateOf<String?>(null) }
+    val work = rememberWork()
+    LaunchedEffect(screen.approval) {
+        kotlinx.coroutines.delay(1500)
+        var late = 0
+        while (problem == null) {
+            try {
+                if (model.checkPhone(screen.pending, screen.approval)) return@LaunchedEffect
+            } catch (e: UserException) {
+                problem = e.message; return@LaunchedEffect
+            }
+            left = ((expires - System.currentTimeMillis()) / 1000).toInt().coerceAtLeast(0)
+            // It may be approved just in time, so the server says when it's too late; a few more tries if it can't be reached
+            if (left == 0 && ++late > 5) { problem = "The request expired before it was approved."; return@LaunchedEffect }
+            kotlinx.coroutines.delay(2000)
+        }
+    }
+    LaunchedEffect(screen.approval) {
+        while (left > 0) { kotlinx.coroutines.delay(1000); left = ((expires - System.currentTimeMillis()) / 1000).toInt().coerceAtLeast(0) }
+    }
+    AuthPage(onBack = { model.go(Screen.SignIn) }) {
+        Title(if (problem != null) "Not approved" else "Approve on your phone",
+              problem ?: "Open the notification from VaultSpec Authenticator and tap this number to sign in to VaultSpec Drive.")
+        if (problem == null) {
+            Text("${screen.approval.number}", fontSize = 64.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
+                 modifier = Modifier.fillMaxWidth().padding(vertical = Space.lg).semantics { contentDescription = "Number ${screen.approval.number}" })
+            Hint("Waiting for your phone · ${left / 60}:${(left % 60).toString().padStart(2, '0')}", live = true)
+        } else {
+            PrimaryButton(if (work.busy) "Sending…" else "Send a new request", null, { work.run { model.askPhoneAgain(screen.pending) } },
+                          Modifier.fillMaxWidth(), tall = true)
+        }
+        ErrorText(work.error)
+        Spacer(Modifier.height(Space.lg))
+        SecondaryButton("Use a code instead", null, { model.go(Screen.TwoFactor(screen.pending)) }, Modifier.fillMaxWidth().heightIn(min = 56.dp))
     }
 }
 

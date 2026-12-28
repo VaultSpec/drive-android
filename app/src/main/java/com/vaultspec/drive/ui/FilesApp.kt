@@ -47,6 +47,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -93,6 +94,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.vaultspec.drive.core.Entry
+import me.vaultspec.drive.core.Share
 import java.io.File
 import java.text.DateFormat
 import java.time.Instant
@@ -150,7 +152,8 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
         val pane = layout.twoPane && split != null && (shown != null || split.gap > 0f)
         Box(if (pane) Modifier.width(split!!.listWidth.dp).fillMaxHeight() else Modifier.weight(1f).fillMaxHeight()) {
             Column(Modifier.fillMaxSize()) {
-                TopBar(files, grid, logo = layout.nav == Nav.Bar, onGrid = { grid = !grid }, onAccount = { accountOpen = true })
+                TopBar(files, grid, logo = layout.nav == Nav.Bar, onGrid = { grid = !grid }, onAccount = { accountOpen = true },
+                       onEmptyTrash = { dialog = Dialog.EmptyTrash })
                 if (!files.online) OfflineBanner { files.reconnect() }
                 val target = files.target
                 if (incoming.isNotEmpty() && target != null) {
@@ -220,6 +223,7 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
                 ItemAction.Move -> dialog = Dialog.Move(e)
                 ItemAction.Trash -> files.trash(e)
                 ItemAction.Restore -> files.restore(e)
+                ItemAction.Erase -> dialog = Dialog.Erase(e)
                 ItemAction.KeepOffline -> files.makeOffline(e)
                 ItemAction.RemoveOffline -> files.removeOffline(e)
                 ItemAction.Leave -> dialog = Dialog.Leave(e)
@@ -239,6 +243,16 @@ fun FilesApp(live: DriveSession, incoming: List<Uri>, onIncomingHandled: () -> U
             title = { Text("Leave ${d.entry.name}?") },
             text = { Text("It goes from Shared with me, and its copies on this ${DeviceKind.noun} are removed. ${files.sharedBy(d.entry) ?: "The owner"} keeps it, and can share it again.") },
             confirmButton = { TextButton(onClick = { files.leave(d.entry); dialog = null }) { Text("Leave", color = Palette.danger) } },
+            dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel", color = Palette.muted) } })
+        is Dialog.Erase -> AlertDialog(onDismissRequest = { dialog = null }, containerColor = Palette.raised,
+            title = { Text("Delete ${d.entry.name} forever?") },
+            text = { Text(if (d.entry.folder) "The folder and everything in it are deleted, with every saved version. This can't be undone." else "The file and every saved version of it are deleted. This can't be undone.") },
+            confirmButton = { TextButton(onClick = { files.erase(d.entry); dialog = null }) { Text("Delete forever", color = Palette.danger) } },
+            dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel", color = Palette.muted) } })
+        Dialog.EmptyTrash -> AlertDialog(onDismissRequest = { dialog = null }, containerColor = Palette.raised,
+            title = { Text("Empty Trash?") },
+            text = { Text("Everything in Trash is deleted for good, with every saved version. This can't be undone.") },
+            confirmButton = { TextButton(onClick = { files.emptyTrash(); dialog = null }) { Text("Empty Trash", color = Palette.danger) } },
             dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel", color = Palette.muted) } })
         null -> {}
     }
@@ -260,9 +274,11 @@ private sealed interface Dialog {
     class ShareWith(val entry: Entry) : Dialog
     class Leave(val entry: Entry) : Dialog
     class Versions(val entry: Entry) : Dialog
+    class Erase(val entry: Entry) : Dialog
+    data object EmptyTrash : Dialog
 }
 
-private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore, KeepOffline, RemoveOffline, Leave, Versions, ShowInFolder }
+private enum class ItemAction { Open, OpenWith, Save, Link, ShareWith, Rename, Move, Trash, Restore, Erase, KeepOffline, RemoveOffline, Leave, Versions, ShowInFolder }
 
 /** Folders open in place; images and text preview here; anything else goes to another app. */
 private fun open(files: Files, e: Entry, preview: (Entry) -> Unit) {
@@ -292,7 +308,7 @@ private fun handOver(context: Context, files: Files, e: Entry, f: File) {
 // ─── Top bar and breadcrumbs ─────────────────────────────────────────────────
 
 @Composable
-private fun TopBar(files: Files, grid: Boolean, logo: Boolean, onGrid: () -> Unit, onAccount: () -> Unit) {
+private fun TopBar(files: Files, grid: Boolean, logo: Boolean, onGrid: () -> Unit, onAccount: () -> Unit, onEmptyTrash: () -> Unit = {}) {
     val p = Palette
     Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = Space.lg).padding(top = Space.sm)) {
         if (files.search != null) { SearchBar(files); Spacer(Modifier.height(Space.sm)); return@Column }
@@ -305,6 +321,7 @@ private fun TopBar(files: Files, grid: Boolean, logo: Boolean, onGrid: () -> Uni
             Text(title(files), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
                  modifier = Modifier.weight(1f).semantics { heading() })
             if (files.place != Place.Trash) IconAction(Lucide.Search, "Search ${files.searchScope ?: top(files.place)}") { files.openSearch() }
+            else if (files.items.isNotEmpty() && files.online) TextButton(onClick = onEmptyTrash) { Text("Empty", color = Palette.danger) }
             IconAction(if (grid) Lucide.List else Lucide.Grid2x2, if (grid) "Show as list" else "Show as grid", onGrid)
             Spacer(Modifier.width(Space.xs))
             val name = files.live.account.username ?: files.live.account.active.firstOrNull() ?: ""
@@ -752,6 +769,7 @@ private fun ItemMenu(files: Files, e: Entry, inSearch: Boolean = false, onDismis
         if (inSearch && files.place != Place.Offline) SheetAction(Lucide.FolderInput, "Show in folder") { onAction(ItemAction.ShowInFolder) }
         if (files.place == Place.Trash) {
             SheetAction(Lucide.RotateCcw, "Restore") { onAction(ItemAction.Restore) }
+            SheetAction(Lucide.Trash2, "Delete forever", danger = true) { onAction(ItemAction.Erase) }
             return@Sheet
         }
         if (e.folder) SheetAction(Lucide.FolderClosed, "Open") { onAction(ItemAction.Open) }
@@ -884,6 +902,7 @@ private fun ShareSheet(files: Files, e: Entry, onDismiss: () -> Unit) {
                 Switch(edit, { edit = it }, colors = SwitchDefaults.colors(checkedTrackColor = Palette.accent))
             }
             Spacer(Modifier.height(Space.lg))
+            PeopleList(files, e)
             PrimaryButton(if (busy) "Sharing…" else "Share", Lucide.Users, {
                 if (!ok || busy) return@PrimaryButton
                 busy = true; error = null
@@ -897,6 +916,52 @@ private fun ShareSheet(files: Files, e: Entry, onDismiss: () -> Unit) {
             error?.let { Spacer(Modifier.height(Space.sm)); Text(it, color = Palette.danger, style = MaterialTheme.typography.bodySmall) }
         }
     }
+}
+
+/** Who it's shared with now: change what each can do, or remove them (which gives it new keys). */
+@Composable
+private fun PeopleList(files: Files, e: Entry) {
+    val scope = rememberCoroutineScope()
+    var people by remember(e.id) { mutableStateOf<List<Share>?>(null) }
+    var working by remember(e.id) { mutableStateOf<String?>(null) }
+    var error by remember(e.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(e.id) { people = runCatching { files.people(e) }.getOrDefault(emptyList()) }
+    val list = people ?: return
+    if (list.isEmpty()) return
+    Text("Shared with", style = MaterialTheme.typography.labelLarge)
+    Spacer(Modifier.height(Space.xs))
+    list.forEach { s ->
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(s.address, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (working == s.id) "Giving it new keys…" else if (s.role == "edit") "Can edit" else "Can view",
+                     style = MaterialTheme.typography.bodySmall, color = Palette.muted)
+            }
+            Switch(s.role == "edit", { on ->
+                if (working != null) return@Switch
+                working = s.id; error = null
+                scope.launch {
+                    runCatching { files.setRole(s, on) }.onSuccess { people = list.map { if (it.id == s.id) it.copy(role = if (on) "edit" else "view") else it } }
+                        .onFailure { error = Files.say(it) }
+                    working = null
+                }
+            }, enabled = working == null, colors = SwitchDefaults.colors(checkedTrackColor = Palette.accent),
+               modifier = Modifier.semantics { contentDescription = "${s.address} can edit" })
+            IconButton(onClick = {
+                if (working != null) return@IconButton
+                working = s.id; error = null
+                scope.launch {
+                    runCatching { files.unshare(s) }.onSuccess { people = list - s; files.note = Files.Note("Stopped sharing with ${s.address}") }
+                        .onFailure { error = Files.say(it) }
+                    working = null
+                }
+            }, enabled = working == null, modifier = Modifier.semantics { contentDescription = "Stop sharing with ${s.address}" }) {
+                Icon(Lucide.X, null, Modifier.size(18.dp), tint = Palette.muted)
+            }
+        }
+    }
+    error?.let { Text(it, color = Palette.danger, style = MaterialTheme.typography.bodySmall) }
+    Spacer(Modifier.height(Space.lg))
 }
 
 @Composable

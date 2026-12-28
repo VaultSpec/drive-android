@@ -12,6 +12,8 @@ import com.vaultspec.drive.data.Servers
 import com.vaultspec.drive.data.SignedOutException
 import me.vaultspec.drive.core.DriveException
 import me.vaultspec.account.AccountClient
+import me.vaultspec.account.AccountOfflineException
+import me.vaultspec.account.PhoneApproval
 import me.vaultspec.account.AccountServerException
 import me.vaultspec.account.NameStatus
 import me.vaultspec.account.NewAccountResult
@@ -24,6 +26,8 @@ sealed interface Screen {
     data object Welcome : Screen
     data object SignIn : Screen
     class TwoFactor(val pending: SignInResult.TwoFactorRequired) : Screen
+    /** Waiting for VaultSpec Authenticator on the person's phone to approve. */
+    class Approve(val pending: SignInResult.TwoFactorRequired, val approval: PhoneApproval) : Screen
     data object SignUp : Screen
     class RecoveryKey(val made: NewAccountResult) : Screen
     class OfferBiometrics(val live: DriveSession) : Screen
@@ -44,8 +48,8 @@ class AccountModel(app: Application) : AndroidViewModel(app) {
     var incoming by mutableStateOf<List<android.net.Uri>>(emptyList())
 
     val device = Device(app)
-    // Cloud knows the apps authenticator, pass, mail and web; Drive signs in as "web" (as Drive web does) until it has its own name
-    val accounts = AccountClient(BuildConfig.CLOUD_BASE_URL, app = "web")
+    // So the phone's approval screen and the sign-in alerts say VaultSpec Drive
+    val accounts = AccountClient(BuildConfig.CLOUD_BASE_URL, app = "drive")
     private val servers = Servers(BuildConfig.CLOUD_BASE_URL, BuildConfig.DRIVE_BASE_URL, BuildConfig.MAIL_BASE_URL, BuildConfig.WEB_URL)
 
     var screen by mutableStateOf(firstScreen())
@@ -68,7 +72,12 @@ class AccountModel(app: Application) : AndroidViewModel(app) {
         val r = friendly { accounts.signIn(name.trim(), password) }
         when (r) {
             is SignInResult.Success -> open(r.signedIn, name.trim())
-            is SignInResult.TwoFactorRequired -> { device.lastName = name.trim(); screen = Screen.TwoFactor(r) }
+            is SignInResult.TwoFactorRequired -> {
+                device.lastName = name.trim()
+                // The phone first when one is set up for it; a problem asking it leaves the code
+                val phone = runCatching { accounts.askPhone(r) }.getOrNull()
+                screen = if (phone != null) Screen.Approve(r, phone) else Screen.TwoFactor(r)
+            }
             is SignInResult.Failed -> throw UserException(
                 if (r.legacy) "Drive needs a VaultSpec address. Sign in with your username, or move your account over in Pass first."
                 else "That name or password isn't right.")
@@ -78,6 +87,32 @@ class AccountModel(app: Application) : AndroidViewModel(app) {
     suspend fun completeTwoFactor(pending: SignInResult.TwoFactorRequired, code: String) {
         val signedIn = friendly(twoFactor = true) { accounts.completeTwoFactor(pending, code) }
         open(signedIn, lastName)
+    }
+
+    /**
+     * Whether the phone approved yet: once it has, signs in and opens the drive. False while waiting, or when VaultSpec
+     * can't be reached for a moment; a denial or expiry ends the wait with a message.
+     */
+    suspend fun checkPhone(pending: SignInResult.TwoFactorRequired, approval: PhoneApproval): Boolean {
+        val approved = try {
+            accounts.phoneApproved(pending, approval)
+        } catch (e: AccountOfflineException) {
+            return false
+        } catch (e: AccountServerException) {
+            throw UserException(when (e.code) {
+                "approval_denied" -> "The sign-in was denied on your phone."
+                "approval_expired", "login_expired" -> "The request expired before it was approved."
+                else -> e.message ?: "Something went wrong. Try again."
+            })
+        }
+        if (approved) completeTwoFactor(pending, approval.pollToken)
+        return approved
+    }
+
+    /** A new request to the phone, after a denial or timeout; the code screen if there's no phone to ask. */
+    suspend fun askPhoneAgain(pending: SignInResult.TwoFactorRequired) {
+        val phone = friendly { accounts.askPhone(pending) }
+        screen = if (phone != null) Screen.Approve(pending, phone) else Screen.TwoFactor(pending)
     }
 
     // ─── Sign up ───

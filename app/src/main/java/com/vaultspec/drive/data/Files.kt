@@ -21,6 +21,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.vaultspec.drive.core.DriveException
+import me.vaultspec.drive.core.Share
 import kotlinx.coroutines.CancellationException
 import me.vaultspec.drive.core.Entry
 import me.vaultspec.drive.core.FileVersion
@@ -314,6 +315,12 @@ class Files(val live: DriveSession, private val context: Context, private val sc
 
     fun restore(e: Entry) = act("Restored") { client.restore(e.id) }
 
+    /** Deletes something in Trash for good, with everything inside it. */
+    fun erase(e: Entry) = act("${e.name} deleted forever") { storage = client.erase(e.id) }
+
+    /** Deletes everything in Trash for good. */
+    fun emptyTrash() = act("Trash emptied") { storage = client.emptyTrash() }
+
     /** The folders inside one, for the "Move to" picker. */
     suspend fun foldersIn(id: String): List<Entry> = withContext(Dispatchers.IO) {
         sorted(client.children(id).filter { it.folder })
@@ -519,6 +526,14 @@ class Files(val live: DriveSession, private val context: Context, private val sc
     suspend fun shareWith(e: Entry, address: String, edit: Boolean) = withContext(Dispatchers.IO) {
         client.shareWith(e.id, address, if (edit) "edit" else "view")
     }
+
+    /** Who the item is shared with now. */
+    suspend fun people(e: Entry): List<Share> = withContext(Dispatchers.IO) { client.shares().filter { it.nodeId == e.id } }
+
+    suspend fun setRole(s: Share, edit: Boolean) = withContext(Dispatchers.IO) { client.setRole(s.id, if (edit) "edit" else "view") }
+
+    /** Stops sharing with them, then gives the item and everything inside new keys (can take a moment for a big folder). */
+    suspend fun unshare(s: Share) = withContext(Dispatchers.IO) { client.unshare(s.id) }
 
     // ─── Uploads ─────────────────────────────────────────────────────────────
 

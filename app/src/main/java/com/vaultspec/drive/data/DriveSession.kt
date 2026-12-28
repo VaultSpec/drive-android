@@ -69,6 +69,9 @@ class DriveSession private constructor(
         root = client.start()
         device.saveAccount(account)
         device.saveRefreshToken(session.refreshToken)
+        // New keys left unfinished after someone was removed (here or on another device). It reads the whole tree, so
+        // it runs apart from opening
+        Thread({ runCatching { client.finishRemovals() } }, "finish-removals").start()
     }
 
     /** Opened offline: tries the drive again (a fresh session first if there wasn't one). True once it's reachable. */
